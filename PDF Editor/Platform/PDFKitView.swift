@@ -4,6 +4,104 @@ import QuartzCore
 import SwiftUI
 
 #if os(iOS)
+// PDFKit owns its scroll views. Observe their geometry without replacing delegates.
+private final class PDFCommentTrackingPDFView: PDFView {
+    var onCommentGeometryChange: (() -> Void)?
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        onCommentGeometryChange?()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        onCommentGeometryChange?()
+    }
+}
+
+private final class PDFCommentScreenOverlay: UIView {
+    private let bubbleLayer = CAShapeLayer()
+    private let textLinesLayer = CAShapeLayer()
+    private var annotation: PDFAnnotation?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        layer.shouldRasterize = false
+        for shape in [bubbleLayer, textLinesLayer] {
+            shape.shouldRasterize = false
+            shape.lineCap = .round
+            shape.lineJoin = .round
+            layer.addSublayer(shape)
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { nil }
+
+    func bind(to annotation: PDFAnnotation) {
+        if self.annotation !== annotation {
+            unbindComment()
+            self.annotation = annotation
+        }
+        updateScreenOwner()
+    }
+
+    private func updateScreenOwner() {
+        guard let annotation else { return }
+        PDFAnnotationService.setCommentScreenOwner(
+            ObjectIdentifier(self), active: window != nil, on: annotation
+        )
+    }
+
+    func unbindComment() {
+        guard let annotation else { return }
+        self.annotation = nil
+        PDFAnnotationService.setCommentScreenOwner(
+            ObjectIdentifier(self), active: false, on: annotation
+        )
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateScreenOwner()
+        let scale = window?.screen.scale ?? traitCollection.displayScale
+        layer.contentsScale = scale
+        bubbleLayer.contentsScale = scale
+        textLinesLayer.contentsScale = scale
+    }
+
+    func configure(color: UIColor, pageBounds: CGRect, page: PDFPage, pdfView: PDFView) {
+        // Convert the PDF basis, not only its bounding rectangle: UIKit flips Y
+        // and rotated pages rotate both the bubble and its tail.
+        let origin = pdfView.convert(pageBounds.origin, from: page)
+        let x = pdfView.convert(CGPoint(x: pageBounds.maxX, y: pageBounds.minY), from: page)
+        let y = pdfView.convert(CGPoint(x: pageBounds.minX, y: pageBounds.maxY), from: page)
+        var transform = CGAffineTransform(
+            a: (x.x - origin.x) / 24, b: (x.y - origin.y) / 24,
+            c: (y.x - origin.x) / 24, d: (y.y - origin.y) / 24,
+            tx: origin.x - frame.minX, ty: origin.y - frame.minY
+        )
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        let scale = pdfView.window?.screen.scale ?? pdfView.traitCollection.displayScale
+        let stroke = CGColor(gray: 0.15, alpha: color.cgColor.alpha)
+        for shape in [bubbleLayer, textLinesLayer] {
+            shape.frame = bounds
+            shape.contentsScale = scale
+            shape.lineWidth = min(hypot(transform.a, transform.b), hypot(transform.c, transform.d))
+        }
+        bubbleLayer.path = PDFCommentIconRenderer.bubblePath().copy(using: &transform)
+        textLinesLayer.path = PDFCommentIconRenderer.textLinesPath().copy(using: &transform)
+        bubbleLayer.fillColor = color.cgColor
+        bubbleLayer.strokeColor = stroke
+        textLinesLayer.fillColor = nil
+        textLinesLayer.strokeColor = stroke
+    }
+}
+
 private final class PDFTextMaskView: UIView {
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1253,7 +1351,7 @@ private extension PDFKitView {
 #if os(macOS)
         let pdfView = PDFInteractionPDFView()
 #else
-        let pdfView = PDFView()
+        let pdfView = PDFCommentTrackingPDFView()
 #endif
         pdfView.autoScales = true
         pdfView.displayDirection = .vertical
@@ -1604,6 +1702,10 @@ extension PDFKitView {
         private var selectionReconciliationToken = 0
 
         private weak var pdfView: PDFView?
+        private var commentScreenOverlays: [PDFAnnotationReference: PDFCommentScreenOverlay] = [:]
+#if os(iOS)
+        private var commentScrollObservations: [ObjectIdentifier: [NSKeyValueObservation]] = [:]
+#endif
         private var observers: [NSObjectProtocol] = []
         private let outlineLayer = CAShapeLayer()
         private let freehandPreviewLayer = CAShapeLayer()
@@ -1727,7 +1829,6 @@ extension PDFKitView {
         private var stagedTextViews: [String: PDFPassiveTextView] = [:]
         private var stagedTextMaskViews: [String: PDFTextMaskView] = [:]
         private var pageOverlayViews: [Int: PDFPageOverlayContainer] = [:]
-        private var commentScreenOverlays: [PDFAnnotationReference: PDFCommentScreenOverlay] = [:]
         private weak var commentScrollClipView: NSClipView?
         private var commentScrollObserver: NSObjectProtocol?
         private var formTextViews: [UUID: PDFFormTextView] = [:]
@@ -2028,6 +2129,9 @@ extension PDFKitView {
             pdfView.layer?.addSublayer(signaturePreviewLayer)
             synchronizeStagedTextEdits()
 #else
+            (pdfView as? PDFCommentTrackingPDFView)?.onCommentGeometryChange = { [weak self] in
+                self?.scheduleOverlayRefresh()
+            }
             pdfView.layer.addSublayer(outlineLayer)
             handleLayers.forEach { pdfView.layer.addSublayer($0) }
             pdfView.layer.addSublayer(freehandPreviewLayer)
@@ -2258,12 +2362,16 @@ extension PDFKitView {
             outlineLayer.removeFromSuperlayer()
             handleLayers.forEach { $0.removeFromSuperlayer() }
             freehandPreviewLayer.removeFromSuperlayer()
+            removeCommentScreenOverlays()
+#if os(iOS)
+            commentScrollObservations.removeAll()
+            (pdfView as? PDFCommentTrackingPDFView)?.onCommentGeometryChange = nil
+#endif
 #if os(macOS)
             freehandStraightLineAnchorLayer.removeFromSuperlayer()
             signaturePreviewLayer.removeFromSuperlayer()
             lastSignaturePreviewViewPoint = nil
             cancelFreehandStraightLine()
-            removeCommentScreenOverlays()
             if let commentScrollObserver {
                 NotificationCenter.default.removeObserver(commentScrollObserver)
                 self.commentScrollObserver = nil
@@ -2304,9 +2412,12 @@ extension PDFKitView {
             pendingTextActivation = nil
             acroFormBaseline = nil
             acroFormCheckGeneration &+= 1
+            removeCommentScreenOverlays()
+#if os(iOS)
+            commentScrollObservations.removeAll()
+#endif
 #if os(macOS)
             hideSignaturePreview()
-            removeCommentScreenOverlays()
             cancelFreehandStraightLine()
             removeTransientStagedTextFallback()
             stagedTextByObjectID.removeAll()
@@ -3039,12 +3150,12 @@ extension PDFKitView {
             onAcroFormChange()
         }
 
-#if os(macOS)
         private func updateCommentScreenOverlays(previewBounds: CGRect?) {
             guard let pdfView, let document = pdfView.document else {
                 removeCommentScreenOverlays()
                 return
             }
+#if os(macOS)
             // The initial observe() runs before the document is installed, so
             // discover its scroll view here and reconnect after replacement.
             let clipView = pdfView.documentView?.enclosingScrollView?.contentView
@@ -3065,6 +3176,9 @@ extension PDFKitView {
                     }
                 }
             }
+#else
+            synchronizeCommentScrollObservations(in: pdfView)
+#endif
             var visibleReferences = Set<PDFAnnotationReference>()
             for page in pdfView.visiblePages {
                 let pageIndex = document.index(for: page)
@@ -3087,17 +3201,26 @@ extension PDFKitView {
                         overlay = existing
                     } else {
                         overlay = PDFCommentScreenOverlay(frame: frame)
+#if os(macOS)
                         overlay.wantsLayer = true
                         overlay.layerContentsRedrawPolicy = .onSetNeedsDisplay
+#endif
                         pdfView.addSubview(overlay)
                         commentScreenOverlays[reference] = overlay
                     }
                     // Updating geometry sets new shape paths in display coordinates.
                     overlay.bind(to: annotation)
                     overlay.frame = frame
+#if os(macOS)
                     overlay.commentColor = annotation.color
                     overlay.layer?.contentsScale = pdfView.window?.backingScaleFactor ?? 2
                     overlay.needsDisplay = true
+#else
+                    overlay.configure(
+                        color: annotation.color, pageBounds: annotationBounds,
+                        page: page, pdfView: pdfView
+                    )
+#endif
                 }
             }
             let staleReferences = commentScreenOverlays.keys.filter {
@@ -3118,6 +3241,35 @@ extension PDFKitView {
             }
             commentScreenOverlays.removeAll()
         }
+
+#if os(iOS)
+        private func synchronizeCommentScrollObservations(in pdfView: PDFView) {
+            var scrollViews: [UIScrollView] = []
+            func collect(in view: UIView) {
+                if let scrollView = view as? UIScrollView { scrollViews.append(scrollView) }
+                view.subviews.forEach { collect(in: $0) }
+            }
+            collect(in: pdfView)
+            let activeIDs = Set(scrollViews.map { ObjectIdentifier($0) })
+            for id in Array(commentScrollObservations.keys) where !activeIDs.contains(id) {
+                commentScrollObservations.removeValue(forKey: id)
+            }
+            for scrollView in scrollViews {
+                let id = ObjectIdentifier(scrollView)
+                guard commentScrollObservations[id] == nil else { continue }
+                commentScrollObservations[id] = [
+                    scrollView.observe(\.contentOffset, options: [.new]) { [weak self] _, _ in
+                        self?.scheduleOverlayRefresh()
+                    },
+                    scrollView.observe(\.zoomScale, options: [.new]) { [weak self] _, _ in
+                        self?.scheduleOverlayRefresh()
+                    },
+                    scrollView.observe(\.bounds, options: [.new]) { [weak self] _, _ in
+                        self?.scheduleOverlayRefresh()
+                    }
+                ]
+            }
+        }
 #endif
 
         func refreshOverlay(previewBounds: CGRect? = nil) {
@@ -3129,8 +3281,8 @@ extension PDFKitView {
             synchronizeAuthoredTextDisplays()
             updateStagedTextOverlays()
 #endif
-#if os(macOS)
             updateCommentScreenOverlays(previewBounds: previewBounds)
+#if os(macOS)
             updateStagedTextOverlays()
             synchronizeAuthoredTextboxes()
 #endif

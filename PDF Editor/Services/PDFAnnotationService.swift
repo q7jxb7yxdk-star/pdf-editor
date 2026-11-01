@@ -7,14 +7,15 @@ import AppKit
 typealias PlatformBezierPath = NSBezierPath
 typealias PlatformColor = NSColor
 typealias PlatformFont = NSFont
+private typealias PlatformImage = NSImage
 #else
 import UIKit
 typealias PlatformBezierPath = UIBezierPath
 typealias PlatformColor = UIColor
 typealias PlatformFont = UIFont
+private typealias PlatformImage = UIImage
 #endif
 
-#if os(macOS)
 // This state is constructed through Swift, independently of PDFKit's annotation
 // loader. It must not retain an annotation, page, or screen overlay.
 nonisolated private final class PDFCommentRenderingState: NSObject, @unchecked Sendable {
@@ -120,9 +121,13 @@ nonisolated private final class PDFVectorCommentAnnotation: PDFAnnotation {
         // PDFKit draws the annotation separately from the page, potentially on
         // another thread. The annotation owns this transient state instead of
         // relying on the page's thread or CGContext identity.
+#if os(macOS)
         let isPrinting = Thread.isMainThread && MainActor.assumeIsolated {
             NSPrintOperation.current != nil
         }
+#else
+        let isPrinting = false
+#endif
         guard !suppressesScreenDrawing || isPrinting else { return }
         let boxOrigin = page?.bounds(for: box).origin ?? .zero
         PDFCommentIconRenderer.draw(
@@ -134,9 +139,9 @@ nonisolated private final class PDFVectorCommentAnnotation: PDFAnnotation {
 
 }
 
-// Shared geometry for the saved PDF appearance and the AppKit screen overlay.
+// Shared geometry for the saved PDF appearance and the platform screen overlays.
 nonisolated enum PDFCommentIconRenderer {
-    static func draw(color: NSColor, in context: CGContext, bounds: CGRect) {
+    static func draw(color: PlatformColor, in context: CGContext, bounds: CGRect) {
         let rect = bounds.standardized
         guard rect.width > 0, rect.height > 0 else { return }
         context.saveGState()
@@ -150,7 +155,7 @@ nonisolated enum PDFCommentIconRenderer {
         context.setLineCap(.round)
 
         context.setFillColor(color.cgColor)
-        context.setStrokeColor(CGColor(gray: 0.15, alpha: color.alphaComponent))
+        context.setStrokeColor(CGColor(gray: 0.15, alpha: color.cgColor.alpha))
         context.addPath(bubblePath())
         context.drawPath(using: .fillStroke)
         context.addPath(textLinesPath())
@@ -187,7 +192,7 @@ nonisolated enum PDFCommentIconRenderer {
 }
 
 nonisolated private final class PDFCommentRenderingPage: PDFPage {
-    override func thumbnail(of size: CGSize, for box: PDFDisplayBox) -> NSImage {
+    override func thumbnail(of size: CGSize, for box: PDFDisplayBox) -> PlatformImage {
         // Covers thumbnail consumers of live pages, including OCR.
         PDFAnnotationService.withFullCommentAppearance(on: self) {
             super.thumbnail(of: size, for: box)
@@ -207,7 +212,6 @@ nonisolated private final class PDFCommentDocumentDelegate: NSObject,
 
     func classForPage() -> AnyClass { PDFCommentRenderingPage.self }
 }
-#endif
 
 struct SignatureStroke: Equatable, Sendable {
     let points: [CGPoint]
@@ -246,7 +250,6 @@ nonisolated enum PDFAnnotationServiceError: LocalizedError {
 }
 
 nonisolated final class PDFAnnotationService {
-#if os(macOS)
     static func usesCommentScreenOverlay(_ annotation: PDFAnnotation) -> Bool {
         (annotation as? PDFVectorCommentAnnotation)?.usesVectorCommentRendering == true
     }
@@ -256,7 +259,6 @@ nonisolated final class PDFAnnotationService {
     ) {
         (annotation as? PDFVectorCommentAnnotation)?.setScreenOwner(owner, active: active)
     }
-#endif
 
     static func withFullCommentAppearance<T>(
         on page: PDFPage, _ render: () throws -> T
@@ -274,22 +276,18 @@ nonisolated final class PDFAnnotationService {
     private static func withFullCommentAppearance<T>(
         on pages: [PDFPage], _ render: () throws -> T
     ) rethrows -> T {
-#if os(macOS)
         let comments = pages.flatMap(\.annotations).compactMap {
             $0 as? PDFVectorCommentAnnotation
         }
         comments.forEach { $0.beginOutputRendering() }
         defer { comments.forEach { $0.endOutputRendering() } }
-#endif
         return try render()
     }
 
     static func makePresentationDocument(data: Data) -> PDFDocument? {
         guard let document = PDFDocument(data: data) else { return nil }
-#if os(macOS)
         // Install before pages instantiate their annotations.
         document.delegate = PDFCommentDocumentDelegate.shared
-#endif
         return document
     }
 
@@ -437,20 +435,12 @@ nonisolated final class PDFAnnotationService {
             width: iconSize,
             height: iconSize
         )
-#if os(macOS)
         let annotation = PDFVectorCommentAnnotation(
             bounds: bounds,
             forType: .text,
             withProperties: nil
         )
         annotation.setBoolean(true, forAnnotationKey: PDFVectorCommentAnnotation.renderingKey)
-#else
-        let annotation = PDFAnnotation(
-            bounds: bounds,
-            forType: .text,
-            withProperties: nil
-        )
-#endif
         annotation.iconType = .comment
         annotation.contents = text
         setPrimaryColor(components(of: .systemYellow), on: annotation)

@@ -240,23 +240,39 @@ final class IOSDocumentBrowserController: NSObject, UIDocumentBrowserViewControl
         ]
         openingTask = Task { [weak self] in
             guard let self else { return }
+            var stage = "Move PDF from Inbox"
             do {
                 // Consume our own Inbox delivery before the browser can copy
                 // it. Deleting the visible document then frees its name for
                 // the next share instead of leaving a hidden naming conflict.
-                let url = try await Task.detached(priority: .userInitiated) {
+                let (url, alreadyImported) = try await Task.detached(priority: .userInitiated) {
                     // Startup organization may already have moved this delivery
                     // before its URL event reached the browser. A newly delivered
                     // file at a reused Inbox path always takes precedence.
                     let sourceURL = FileManager.default.fileExists(atPath: request.url.path)
                         ? request.url
                         : relocatedURL ?? request.url
-                    return try ManualPDFSaveCoordinator.adoptInboxDocumentIfNeeded(
+                    if let adoptedURL = try ManualPDFSaveCoordinator.adoptInboxDocumentIfNeeded(
                         from: sourceURL
-                    ) ?? sourceURL
+                    ) {
+                        return (adoptedURL, true)
+                    }
+                    // Startup organization can also have completed the import.
+                    if let relocatedURL, sourceURL == relocatedURL {
+                        return (sourceURL, true)
+                    }
+                    return (sourceURL, false)
                 }.value
                 try Task.checkCancellation()
                 guard !self.isShutDown else { return }
+                // An adopted delivery already has its final app-owned URL.
+                // Opening it must not depend on the browser's reveal service.
+                if alreadyImported {
+                    self.openingTask = nil
+                    self.readDocument(at: url)
+                    return
+                }
+                stage = "Reveal or import PDF"
                 let revealedURL = try await self.browserViewController.revealDocument(
                     at: url,
                     importIfNeeded: true
@@ -268,7 +284,7 @@ final class IOSDocumentBrowserController: NSObject, UIDocumentBrowserViewControl
             } catch {
                 self.openingTask = nil
                 guard !self.isShutDown else { return }
-                self.failOpenRequest(error)
+                self.failOpenRequest(IOSDocumentOpenError(stage: stage, underlyingError: error))
             }
         }
     }
@@ -364,11 +380,13 @@ final class IOSDocumentBrowserController: NSObject, UIDocumentBrowserViewControl
                 }
                 return
             }
+            var stage = "Read PDF file"
             do {
                 let data = try await Task.detached(priority: .userInitiated) {
                     try IOSDocumentFileReader.readData(at: standardizedURL)
                 }.value
                 try Task.checkCancellation()
+                stage = "Load PDF document"
                 let document = try PDFEditorDocument(data: data)
                 self.openingTask = nil
                 if self.pendingOpenRequest != nil {
@@ -395,7 +413,7 @@ final class IOSDocumentBrowserController: NSObject, UIDocumentBrowserViewControl
                 }
                 self.openingTask = nil
                 guard !self.isShutDown else { return }
-                self.failOpenRequest(error)
+                self.failOpenRequest(IOSDocumentOpenError(stage: stage, underlyingError: error))
             }
         }
     }
@@ -489,6 +507,20 @@ final class IOSDocumentBrowserController: NSObject, UIDocumentBrowserViewControl
         let presenter = browserViewController.presentedViewController
             ?? browserViewController
         presenter.present(alert, animated: true)
+    }
+}
+
+nonisolated private struct IOSDocumentOpenError: LocalizedError {
+    let stage: String
+    let underlyingError: Error
+
+    var errorDescription: String? {
+        let error = underlyingError as NSError
+        var message = "\(error.localizedDescription)\n\nStage: \(stage)\n\(error.domain) (\(error.code))"
+        if let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError {
+            message += "\nUnderlying: \(underlying.domain) (\(underlying.code))"
+        }
+        return message
     }
 }
 
