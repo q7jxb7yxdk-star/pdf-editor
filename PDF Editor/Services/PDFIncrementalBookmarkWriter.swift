@@ -1,5 +1,158 @@
 import Foundation
 
+enum PDFImportedFontRepair {
+    private static let wrongEncoding = Data("/UniGB-UCS2-H".utf8)
+    private static let repairedEncoding = Data("/Encoding/UniCNS-UCS2-H".utf8)
+
+    // UniCNS-UCS2-H maps printable ASCII to CIDs 1...95. These are
+    // PingFang HK Light advances (in PDF's 1000-unit scale), rounded up.
+    // Apple viewers may use PingFang in place of unembedded MSung-Light.
+    private static let latinAdvances = [
+        333, 333, 391, 600, 600, 955, 711, 223, 333, 333,
+        500, 605, 258, 605, 258, 500, 600, 396, 600, 600,
+        600, 600, 600, 543, 600, 600, 258, 258, 605, 605,
+        605, 525, 853, 644, 670, 725, 698, 634, 574, 743,
+        711, 225, 506, 677, 586, 869, 712, 762, 634, 762,
+        665, 622, 621, 702, 627, 917, 621, 645, 615, 333,
+        500, 333, 502, 500, 333, 552, 576, 538, 576, 548,
+        370, 584, 545, 246, 261, 515, 224, 838, 546, 578,
+        576, 576, 360, 493, 351, 547, 468, 742, 493, 478,
+        477, 333, 184, 333, 500,
+    ]
+
+    static func correctedData(_ data: Data) -> Data? {
+        guard containsRepairableEncoding(in: data),
+              data.range(of: Data("/ByteRange".utf8)) == nil,
+              data.range(of: Data("/XRefStm".utf8)) == nil else { return nil }
+
+        let source = Array(data)
+        guard let xref = try? CrossReference(source: source),
+              xref.encryptionReference == nil else { return nil }
+
+        let offsets = xref.entries.filter { source.indices.contains($0.value.offset) }
+            .sorted { $0.value.offset < $1.value.offset }
+        var corrected = data
+        var didRepair = false
+        for (index, entry) in offsets.enumerated() {
+            let offset = entry.value.offset
+            let nextOffset = index + 1 < offsets.count ? offsets[index + 1].value.offset : source.count
+            // The supported Type 0 font is a small, uncompressed indirect
+            // dictionary. Never search or replace inside PDF stream data.
+            let end = min(nextOffset, offset + 4096)
+            let range = (data.startIndex + offset)..<(data.startIndex + end)
+            guard containsRepairableEncoding(in: data, range: range) else { continue }
+            var scanner = PDFByteScanner(bytes: Array(source[offset..<end]))
+            guard scanner.readToken() == String(entry.key),
+                  scanner.readToken() == String(entry.value.generation),
+                  scanner.readToken() == "obj" else { continue }
+            scanner.skipWhitespaceAndComments()
+            let bodyOffset = offset + scanner.index
+            guard let body = scanner.readCompoundValue(),
+                  scanner.readToken() == "endobj",
+                  let repairedBody = repairedFont(body),
+                  repairedBody != body else { continue }
+
+            // Revised names and widths occupy the same bytes as their originals,
+            // preserving existing xref offsets and all page content streams.
+            let lowerBound = corrected.startIndex + bodyOffset
+            corrected.replaceSubrange(lowerBound..<(lowerBound + body.count), with: repairedBody)
+            didRepair = true
+        }
+        return didRepair ? corrected : nil
+    }
+
+    private static func containsRepairableEncoding(in data: Data, range: Range<Int>? = nil) -> Bool {
+        data.range(of: wrongEncoding, in: range) != nil ||
+            data.range(of: repairedEncoding, in: range) != nil
+    }
+
+    private static func repairedFont(_ font: [UInt8]) -> [UInt8]? {
+        guard PDFDictionaryEditor.name(named: "Type", in: font) == "Font",
+              PDFDictionaryEditor.name(named: "Subtype", in: font) == "Type0",
+              PDFDictionaryEditor.name(named: "BaseFont", in: font) == "MSung-Light",
+              PDFDictionaryEditor.entryRange(named: "ToUnicode", in: font) == nil,
+              let encoding = PDFDictionaryEditor.entryRange(named: "Encoding", in: font),
+              font[encoding].elementsEqual("/Encoding /UniGB-UCS2-H".utf8) ||
+                  font[encoding].elementsEqual(repairedEncoding),
+              let descendants = PDFDictionaryEditor.valueRange(named: "DescendantFonts", in: font)
+        else { return nil }
+
+        var array = PDFByteScanner(bytes: font, index: descendants.lowerBound)
+        guard array.readToken() == "[" else { return nil }
+        array.skipWhitespaceAndComments()
+        let cidFontOffset = array.index
+        guard let cidFont = array.readCompoundValue(),
+              array.readToken() == "]",
+              PDFDictionaryEditor.name(named: "BaseFont", in: cidFont) == "MSung-Light",
+              PDFDictionaryEditor.name(named: "Subtype", in: cidFont) == "CIDFontType0",
+              let system = PDFDictionaryEditor.rawValue(named: "CIDSystemInfo", in: cidFont),
+              PDFDictionaryEditor.value(named: "Registry", in: system) == "(Adobe)",
+              PDFDictionaryEditor.value(named: "Ordering", in: system) == "(CNS1)",
+              let descriptor = PDFDictionaryEditor.rawValue(named: "FontDescriptor", in: cidFont),
+              descriptor.starts(with: "<<".utf8),
+              ["FontFile", "FontFile2", "FontFile3"].allSatisfy({
+                  PDFDictionaryEditor.entryRange(named: $0, in: descriptor) == nil
+              }) else { return nil }
+        var result = font
+        result.replaceSubrange(encoding, with: repairedEncoding)
+        if let widths = PDFDictionaryEditor.valueRange(named: "W", in: cidFont),
+           let revised = correctedLatinWidths(Array(cidFont[widths])) {
+            let start = cidFontOffset + widths.lowerBound
+            result.replaceSubrange(start..<(start + widths.count), with: revised)
+        }
+        return result
+    }
+
+    private static func correctedLatinWidths(_ widths: [UInt8]) -> [UInt8]? {
+        var scanner = PDFByteScanner(bytes: widths)
+        guard scanner.readToken() == "[" else { return nil }
+        var result = widths
+        while let token = scanner.readToken() {
+            if token == "]" { return result }
+            guard let firstCID = Int(token), (0...65535).contains(firstCID),
+                  let next = scanner.readToken() else { return nil }
+            if next == "[" {
+                var cid = firstCID
+                while true {
+                    scanner.skipWhitespaceAndComments()
+                    let start = scanner.index
+                    guard let width = scanner.readToken() else { return nil }
+                    if width == "]" { break }
+                    guard cid <= 65535, widen(
+                        width, at: start..<scanner.index, for: cid...cid, in: &result
+                    ) else { return nil }
+                    cid += 1
+                }
+            } else {
+                guard let lastCID = Int(next), (firstCID...65535).contains(lastCID) else { return nil }
+                scanner.skipWhitespaceAndComments()
+                let start = scanner.index
+                guard let width = scanner.readToken(),
+                      widen(width, at: start..<scanner.index, for: firstCID...lastCID, in: &result)
+                else { return nil }
+            }
+        }
+        return nil
+    }
+
+    private static func widen(
+        _ token: String,
+        at range: Range<Int>,
+        for cids: ClosedRange<Int>,
+        in widths: inout [UInt8]
+    ) -> Bool {
+        guard let width = Int(token), width >= 0 else { return false }
+        guard cids.lowerBound >= 1, cids.upperBound <= latinAdvances.count,
+              let minimum = latinAdvances[(cids.lowerBound - 1)..<cids.upperBound].max(),
+              width < minimum else { return true }
+        let revised = String(minimum).utf8
+        if revised.count == range.count {
+            widths.replaceSubrange(range, with: revised)
+        }
+        return true
+    }
+}
+
 enum PDFIncrementalBookmarkWriterError: Error, LocalizedError {
     case invalidCrossReference
     case invalidCatalog
@@ -265,6 +418,7 @@ private struct CrossReference {
         }
         self.startXRef = startXRef
         var entries: [Int: (offset: Int, generation: Int)] = [:]
+        var freeObjects = Set<Int>()
         var visitedOffsets = Set<Int>()
         var offset: Int? = startXRef
         var latestTrailer: [UInt8]?
@@ -274,9 +428,11 @@ private struct CrossReference {
             }
             let section = try Self.parseSection(source: source, offset: currentOffset)
             if latestTrailer == nil { latestTrailer = section.trailer }
-            for (objectNumber, entry) in section.entries where entries[objectNumber] == nil {
+            for (objectNumber, entry) in section.entries
+            where entries[objectNumber] == nil && !freeObjects.contains(objectNumber) {
                 entries[objectNumber] = entry
             }
+            freeObjects.formUnion(section.freeObjects)
             offset = PDFDictionaryEditor.integer(named: "Prev", in: section.trailer)
         }
         self.entries = entries
@@ -298,6 +454,7 @@ private struct CrossReference {
         offset: Int
     ) throws -> (
         entries: [Int: (offset: Int, generation: Int)],
+        freeObjects: Set<Int>,
         trailer: [UInt8]
     ) {
         var scanner = PDFByteScanner(bytes: source, index: offset)
@@ -307,14 +464,16 @@ private struct CrossReference {
             throw PDFIncrementalBookmarkWriterError.invalidCrossReference
         }
         var entries: [Int: (offset: Int, generation: Int)] = [:]
+        var freeObjects = Set<Int>()
         while true {
             guard let token = scanner.readToken() else {
                 throw PDFIncrementalBookmarkWriterError.invalidCrossReference
             }
             if token == "trailer" { break }
-            guard let firstObject = Int(token),
+            guard let firstObject = Int(token), firstObject >= 0,
                   let countToken = scanner.readToken(),
-                  let count = Int(countToken), count >= 0 else {
+                  let count = Int(countToken), count >= 0,
+                  count <= Int.max - firstObject else {
                 throw PDFIncrementalBookmarkWriterError.invalidCrossReference
             }
             for objectNumber in firstObject..<(firstObject + count) {
@@ -325,15 +484,20 @@ private struct CrossReference {
                       let generation = Int(generationToken) else {
                     throw PDFIncrementalBookmarkWriterError.invalidCrossReference
                 }
-                if state == "n" {
+                switch state {
+                case "n":
                     entries[objectNumber] = (entryOffset, generation)
+                case "f":
+                    freeObjects.insert(objectNumber)
+                default:
+                    throw PDFIncrementalBookmarkWriterError.invalidCrossReference
                 }
             }
         }
         guard let trailer = scanner.readCompoundValue() else {
             throw PDFIncrementalBookmarkWriterError.invalidCrossReference
         }
-        return (entries, trailer)
+        return (entries, freeObjects, trailer)
     }
 
     private static func lastStartXRef(in source: [UInt8]) -> Int? {
@@ -447,13 +611,17 @@ private enum PDFDictionaryEditor {
     }
 
     static func rawValue(named name: String, in dictionary: [UInt8]) -> [UInt8]? {
+        valueRange(named: name, in: dictionary).map { Array(dictionary[$0]) }
+    }
+
+    static func valueRange(named name: String, in dictionary: [UInt8]) -> Range<Int>? {
         guard let range = entryRange(named: name, in: dictionary) else { return nil }
         var scanner = PDFByteScanner(bytes: dictionary, index: range.lowerBound)
         guard scanner.readToken() == "/\(name)" else { return nil }
         scanner.skipWhitespaceAndComments()
         let valueStart = scanner.index
         guard let valueEnd = scanner.consumeValue() else { return nil }
-        return Array(dictionary[valueStart..<valueEnd])
+        return valueStart..<valueEnd
     }
 
     static func references(in value: [UInt8]) -> [PDFReference] {
@@ -469,7 +637,7 @@ private enum PDFDictionaryEditor {
         return result
     }
 
-    private static func entryRange(named name: String, in dictionary: [UInt8]) -> Range<Int>? {
+    static func entryRange(named name: String, in dictionary: [UInt8]) -> Range<Int>? {
         var scanner = PDFByteScanner(bytes: dictionary)
         guard scanner.readToken() == "<<" else { return nil }
         while true {

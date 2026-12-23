@@ -112,6 +112,34 @@ bool PEPDFDocumentCopyData(
     size_t* outputLength
 );
 
+// Encoded JPEG or Flate bytes are valid only during the callback. Dimensions are the
+// lengths of the two image axes in page coordinates, including parent Forms.
+typedef bool (*PEPDFImagePlacementVisitor)(
+    void* context,
+    const uint8_t* encodedBytes,
+    size_t encodedLength,
+    double widthPoints,
+    double heightPoints
+);
+
+bool PEPDFPageVisitImagePlacements(
+    PEPDFDocumentRef document,
+    int32_t pageIndex,
+    PEPDFImagePlacementVisitor visitor,
+    void* context
+);
+
+// Produces PNG Predictor 15 rows for tightly packed 8-bit gray or RGB data.
+// The output must have one extra byte per row for its filter number.
+bool PEPDFImageApplyPNGPrediction(
+    const uint8_t* pixels,
+    size_t pixelBytes,
+    size_t bytesPerRow,
+    size_t components,
+    uint8_t* output,
+    size_t outputBytes
+);
+
 bool PEPDFAnnotationSetColor(
     PEPDFDocumentRef document,
     int32_t pageIndex,

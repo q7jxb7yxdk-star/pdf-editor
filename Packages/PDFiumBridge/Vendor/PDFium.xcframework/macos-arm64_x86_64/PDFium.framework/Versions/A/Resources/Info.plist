@@ -13,9 +13,9 @@
     <key>CFBundlePackageType</key>
     <string>FMWK</string>
     <key>CFBundleShortVersionString</key>
-    <string>144.0.7811</string>
+    <string>161.0.8206</string>
     <key>CFBundleVersion</key>
-    <string>144.0.7811</string>
+    <string>161.0.8206</string>
     <key>CFBundleSupportedPlatforms</key>
     <array>
         <string>MacOSX</string>

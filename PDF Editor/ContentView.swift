@@ -544,6 +544,22 @@ struct ContentView: View {
     @State private var imageExportProgressCompleted = 0
     @State private var imageExportProgressTotal = 0
     @State private var isExportingImages = false
+    @State private var showsCompressionAfterToolsDismissal = false
+    @State private var showsCompressionOptions = false
+    @State private var compressionSheetHostHeight: CGFloat?
+    @State private var compressionMode: PDFCompressionMode = .standard
+    @State private var compressionResult: PDFCompressionResult?
+    @State private var compressionCache: PDFCompressionCache?
+    @State private var compressionExportError: String?
+    @State private var requestsCompressedPDFExport = false
+#if os(macOS)
+    @State private var compressionHostWindow: NSWindow?
+    @State private var compressionSheetEndObserver: AnyCancellable?
+    @State private var isPresentingCompressedPDFSave = false
+#else
+    @State private var showsCompressedPDFExporter = false
+    @State private var compressedPDFExportURL: URL?
+#endif
     @State private var showsManualSaveExporter = false
     @State private var manualSaveExportSourceURL: URL?
     @State private var pendingManualSave: PendingManualSave?
@@ -725,8 +741,11 @@ struct ContentView: View {
                 pageObjectLoadTask?.cancel()
 #if os(macOS)
                 formDesignFocusRecovery.cancel()
+                clearCompressionExport()
                 nativeDocumentReference?.document?.prepareSave = nil
                 nativeDocumentReference?.document?.saveActivityDidChange = nil
+#else
+                compressionCache = nil
 #endif
             }
     }
@@ -1049,6 +1068,29 @@ struct ContentView: View {
                 onExport: startImageExport
             )
         }
+#if os(iOS)
+        .onGeometryChange(for: CGFloat.self) { geometry in
+            geometry.size.height.rounded(.down)
+        } action: { height in
+            if height.isFinite, height > 0 {
+                compressionSheetHostHeight = height
+            }
+        }
+#endif
+        .sheet(isPresented: $showsCompressionOptions, onDismiss: exportCompressedPDFIfRequested) {
+            PDFCompressionOptionsView(
+                mode: $compressionMode,
+                result: $compressionResult,
+                exportError: $compressionExportError,
+                availableHeight: compressionSheetHostHeight,
+                usesCenteredForm: usesCenteredCompressionForm,
+                onCompress: compressPDF,
+                onSave: {
+                    compressionExportError = nil
+                    requestsCompressedPDFExport = true
+                }
+            )
+        }
         .sheet(isPresented: $showsProtectPDF) {
             PDFProtectView(
                 onProtect: { password in
@@ -1107,6 +1149,13 @@ struct ContentView: View {
                 isPresented: $showsManualSaveExporter,
                 sourceURL: manualSaveExportSourceURL,
                 onCompletion: finishManualSaveExport
+            )
+        )
+        .background(
+            NativePDFExportPresenter(
+                isPresented: $showsCompressedPDFExporter,
+                sourceURL: compressedPDFExportURL,
+                onCompletion: finishCompressedPDFExport
             )
         )
 #endif
@@ -1408,6 +1457,10 @@ struct ContentView: View {
     }
 
     private func toolPanelDidDismiss() {
+        if showsCompressionAfterToolsDismissal {
+            showsCompressionAfterToolsDismissal = false
+            showsCompressionOptions = true
+        }
         if let kind = pendingFormDesignKindAfterTools {
             pendingFormDesignKindAfterTools = nil
             beginFormFieldPlacement(kind)
@@ -2494,6 +2547,8 @@ struct ContentView: View {
             break
         case .exportImage:
             beginImageExport()
+        case .compressPDF:
+            beginPDFCompression()
         case .protectPDF:
             beginPasswordProtection()
         case .removePassword:
@@ -2545,6 +2600,153 @@ struct ContentView: View {
         }
         showsPasswordRemovalConfirmation = true
     }
+
+    private var usesCenteredCompressionForm: Bool {
+#if os(iOS)
+        UIDevice.current.userInterfaceIdiom == .pad && horizontalSizeClass == .regular
+#else
+        false
+#endif
+    }
+
+    private func beginPDFCompression() {
+        guard !isSaving, !isRunningOCR, !isExportingImages,
+              !isAdoptingImportedDocument else { return }
+#if os(macOS)
+        guard !isPresentingCompressedPDFSave else { return }
+        let documentWindow = nativeDocumentReference?.document?.windowControllers.first?.window
+        compressionHostWindow = documentWindow ?? NSApp.keyWindow?.sheetParent ?? NSApp.keyWindow
+#else
+        guard compressedPDFExportURL == nil else { return }
+#endif
+        compressionMode = .standard
+        compressionResult = nil
+        compressionCache = PDFCompressionCache()
+        compressionExportError = nil
+        if !usesInlinePanels && showsToolPanel {
+            showsCompressionAfterToolsDismissal = true
+            showsToolPanel = false
+        } else {
+            showsCompressionOptions = true
+        }
+    }
+
+    private func compressPDF(
+        mode: PDFCompressionMode, onProgress: @escaping PDFCompressionProgressHandler
+    ) async throws -> PDFCompressionResult {
+        guard !document.isEncrypted, !document.isLocked,
+              document.pendingPasswordProtection == nil else {
+            throw PDFCompressionError.protectedPDF
+        }
+        guard !document.hasDigitalSignatures else { throw PDFCompressionError.signedPDF }
+        guard !isSaving, !isAdoptingImportedDocument, let compressionCache else {
+            throw PDFCompressionError.preparationFailed
+        }
+        try document.synchronizeAcroFormChangesIfNeeded(undoManager: undoManager)
+        let data: Data
+        if editorState.hasUnsavedChanges || !pendingTextEditStore.edits.isEmpty {
+            // Include pending text edits in the copy without installing a save snapshot.
+            data = try await preparePendingManualSave().preparation.data
+        } else {
+            data = try document.snapshot(contentType: .pdf)
+        }
+        try Task.checkCancellation()
+        return try await PDFCompressionService.compress(
+            data: data, mode: mode, cache: compressionCache, onProgress: onProgress
+        )
+    }
+
+    private func exportCompressedPDFIfRequested() {
+        let requestedExport = requestsCompressedPDFExport
+        requestsCompressedPDFExport = false
+        guard requestedExport, let result = compressionResult, let data = result.exportData else {
+#if os(macOS)
+            clearCompressionExport()
+#else
+            compressionResult = nil
+            compressionCache = nil
+#endif
+            return
+        }
+        let filename = "\(suggestedSaveFilename)-\(result.mode.filenameSuffix).pdf"
+#if os(macOS)
+        isPresentingCompressedPDFSave = true
+        let sourceURL = saveURL ?? documentFileURL
+        afterCompressionSheetEnds {
+            guard isPresentingCompressedPDFSave else { return }
+            presentPDFCopySavePanel(
+                data: data, filename: filename, in: compressionHostWindow, excluding: sourceURL
+            ) { result in
+                guard isPresentingCompressedPDFSave else { return }
+                switch result {
+                case .success(true):
+                    clearCompressionExport()
+                    return
+                case .success(false):
+                    break
+                case let .failure(error):
+                    compressionExportError = error.localizedDescription
+                }
+                afterCompressionSheetEnds {
+                    guard isPresentingCompressedPDFSave else { return }
+                    isPresentingCompressedPDFSave = false
+                    showsCompressionOptions = true
+                }
+            }
+        }
+#else
+        compressionResult = nil
+        compressionCache = nil
+        do {
+            compressedPDFExportURL = try makeManualSaveExportFile(data: data, filename: filename)
+            showsCompressedPDFExporter = true
+        } catch {
+            present(error)
+        }
+#endif
+    }
+
+#if os(macOS)
+    private func afterCompressionSheetEnds(_ action: @escaping () -> Void) {
+        compressionSheetEndObserver = nil
+        guard let window = compressionHostWindow, window.attachedSheet != nil else {
+            DispatchQueue.main.async { action() }
+            return
+        }
+        // SwiftUI can run onDismiss before AppKit finishes the sheet transition.
+        // Wait on the original document window before starting another sheet.
+        compressionSheetEndObserver = NotificationCenter.default
+            .publisher(for: NSWindow.didEndSheetNotification, object: window)
+            .receive(on: DispatchQueue.main)
+            .first { [weak window] _ in window?.attachedSheet == nil }
+            .sink { _ in
+                compressionSheetEndObserver = nil
+                action()
+            }
+    }
+
+    private func clearCompressionExport() {
+        compressionSheetEndObserver = nil
+        compressionHostWindow = nil
+        isPresentingCompressedPDFSave = false
+        requestsCompressedPDFExport = false
+        compressionResult = nil
+        compressionCache = nil
+        compressionExportError = nil
+    }
+#endif
+
+#if os(iOS)
+    private func finishCompressedPDFExport(_ result: Result<URL, Error>) {
+        if let compressedPDFExportURL {
+            try? FileManager.default.removeItem(at: compressedPDFExportURL.deletingLastPathComponent())
+        }
+        compressedPDFExportURL = nil
+        if case let .failure(error) = result, !Self.isUserCancellation(error) {
+            present(error)
+        }
+    }
+#endif
 
     private func beginImageExport() {
         guard document.pageCount > 0 else {
@@ -2728,7 +2930,7 @@ struct ContentView: View {
             guard case let .split(documents) = result, let data = documents.first else { return }
             let filename = "Page \(index + 1).pdf"
 #if os(macOS)
-            presentSinglePageSavePanel(data: data, filename: filename)
+            presentPDFCopySavePanel(data: data, filename: filename, in: NSApp.keyWindow)
 #else
             splitExportDocument = PDFExportDocument(data: data, filename: filename)
             Task { @MainActor in
@@ -2741,22 +2943,44 @@ struct ContentView: View {
     }
 
 #if os(macOS)
-    private func presentSinglePageSavePanel(data: Data, filename: String) {
+    private func presentPDFCopySavePanel(
+        data: Data,
+        filename: String,
+        in window: NSWindow?,
+        excluding sourceURL: URL? = nil,
+        onCompletion: ((Result<Bool, Error>) -> Void)? = nil
+    ) {
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.nameFieldStringValue = filename
         panel.canCreateDirectories = true
 
         let completionHandler: (NSApplication.ModalResponse) -> Void = { response in
+            var result: Result<Bool, Error> = .success(false)
+            defer {
+                if let onCompletion {
+                    panel.orderOut(nil)
+                    onCompletion(result)
+                }
+            }
             guard response == .OK, let url = panel.url else { return }
             do {
+                if let sourceURL,
+                   ManualPDFSaveDestinationPolicy.updatesReferenceSnapshot(originalURL: sourceURL, targetURL: url) {
+                    throw PDFCompressionError.originalDestination
+                }
                 try data.write(to: url, options: .atomic)
+                result = .success(true)
             } catch {
-                present(error)
+                if onCompletion == nil {
+                    present(error)
+                } else {
+                    result = .failure(error)
+                }
             }
         }
 
-        if let window = NSApp.keyWindow {
+        if let window {
             panel.beginSheetModal(for: window, completionHandler: completionHandler)
         } else {
             panel.begin(completionHandler: completionHandler)

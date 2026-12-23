@@ -2,7 +2,7 @@ import Foundation
 import SwiftASN1
 @_spi(CMS) @_spi(FixedExpiryValidationTime) import X509
 
-/// All use of Swift Certificates' CMS SPI is isolated here and pinned to 1.20.0.
+/// All use of Swift Certificates' CMS SPI is isolated here and pinned to 1.22.0.
 /// SecKey signing stays inside Security.framework; no private-key export occurs.
 nonisolated enum PDFCMSService {
     static func sign(_ content: Data, identity: PDFSigningIdentity, signingDate: Date) async throws -> Data {

@@ -20,6 +20,7 @@ enum PDFToolAction: Equatable {
     case rotateRight
     case combineFiles
     case exportImage
+    case compressPDF
     case addSignature
     case addCheckmark
     case addCrossmark
@@ -171,6 +172,7 @@ struct PDFToolSidebar: View {
 
                     section("Export PDF to") {
                         tool("Image format", icon: "photo", action: .exportImage)
+                        tool("Compress PDF", icon: "arrow.down.right.and.arrow.up.left", action: .compressPDF)
                     }
 
                     section("Acroform") {
@@ -637,6 +639,211 @@ enum PDFImageExportPageScope: String, CaseIterable, Identifiable {
         case .currentPage: "Current page"
         case .allPages: "All pages"
         }
+    }
+}
+
+struct PDFCompressionOptionsView: View {
+    @Binding var mode: PDFCompressionMode
+    @Binding var result: PDFCompressionResult?
+    @Binding var exportError: String?
+    let availableHeight: CGFloat?
+    let usesCenteredForm: Bool
+    let onCompress: (PDFCompressionMode, @escaping PDFCompressionProgressHandler) async throws -> PDFCompressionResult
+    let onSave: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var activeMode: PDFCompressionMode?
+    @State private var progress: PDFCompressionProgress = .preparingDocument
+    @State private var errorMessage: String?
+#if os(iOS)
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
+    @State private var contentHeight: CGFloat = 260
+#endif
+
+    var body: some View {
+        sheetContent
+            .onChange(of: mode) {
+                result = nil
+                errorMessage = nil
+                exportError = nil
+            }
+            .task(id: activeMode) {
+                guard let activeMode else { return }
+                do {
+                    let compressed = try await onCompress(activeMode) { update in
+                        progress = update
+                    }
+                    try Task.checkCancellation()
+                    result = compressed
+                } catch {
+                    if !Task.isCancelled {
+                        errorMessage = error.localizedDescription
+                    }
+                }
+                self.activeMode = nil
+            }
+    }
+
+    @ViewBuilder
+    private var sheetContent: some View {
+#if os(iOS)
+        if usesCenteredForm {
+            scrollableContent
+                .frame(idealWidth: 420, maxWidth: 460)
+                .frame(height: min(contentHeight, availableHeight ?? contentHeight))
+                .presentationSizing(.fitted)
+        } else {
+            scrollableContent
+                .presentationDetents([compactDetent])
+        }
+#else
+        compressionContent.frame(width: 400)
+#endif
+    }
+
+#if os(iOS)
+    private var scrollableContent: some View {
+        ScrollView {
+            compressionContent
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { geometry in
+                    geometry.size.height.rounded(.up)
+                } action: { height in
+                    if height.isFinite, height > 0 {
+                        contentHeight = height
+                    }
+                }
+        }
+        .scrollBounceBehavior(.basedOnSize)
+    }
+
+    private var compactDetent: PresentationDetent {
+        if verticalSizeClass == .compact || availableHeight.map({ contentHeight > $0 }) == true {
+            return .large
+        }
+        return .height(contentHeight)
+    }
+#endif
+
+    private var compressionContent: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Compress PDF")
+                .font(.title2.bold())
+            Picker("Compression", selection: $mode) {
+                ForEach(PDFCompressionMode.allCases, id: \.self) { mode in
+                    Text(mode.title).tag(mode)
+                }
+            }
+            .pickerStyle(.segmented)
+            .disabled(activeMode != nil)
+            Text(mode.detail)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            if activeMode != nil {
+                compressionProgressView
+                    .progressViewStyle(.linear)
+            }
+            if let result {
+                LabeledContent("Original size", value: formattedSize(result.originalByteCount))
+                if let data = result.exportData {
+                    LabeledContent("Compressed size", value: formattedSize(data.count))
+                } else {
+                    Text("No smaller copy was produced at this level.")
+                        .foregroundStyle(.secondary)
+                }
+            }
+            if let message = errorMessage ?? exportError {
+                Text(message)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            compressionActions
+        }
+        .padding(24)
+    }
+
+    @ViewBuilder
+    private var compressionActions: some View {
+#if os(iOS)
+        ViewThatFits(in: .horizontal) {
+            HStack {
+                Spacer(minLength: 0)
+                closeButton.fixedSize(horizontal: true, vertical: false)
+                primaryButton.fixedSize(horizontal: true, vertical: false)
+            }
+            VStack(alignment: .trailing) {
+                closeButton
+                primaryButton
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+#else
+        HStack {
+            Spacer()
+            closeButton
+            primaryButton
+        }
+#endif
+    }
+
+    private var closeButton: some View {
+        Button("Close") { dismiss() }
+            .keyboardShortcut(.cancelAction)
+    }
+
+    @ViewBuilder
+    private var primaryButton: some View {
+        if result?.exportData != nil {
+            Button("Save Copy…") {
+                onSave()
+                dismiss()
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+        } else {
+            Button("Compress") {
+                errorMessage = nil
+                progress = .preparingDocument
+                activeMode = mode
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(activeMode != nil || result != nil)
+        }
+    }
+
+    @ViewBuilder
+    private var compressionProgressView: some View {
+        switch progress {
+        case .preparingDocument:
+            ProgressView("Preparing PDF…")
+        case let .scanningPages(completed, total):
+            countedProgress("Scanning pages", completed: completed, total: total)
+        case .findingImages:
+            ProgressView("Finding images…")
+        case let .compressingImages(completed, total):
+            countedProgress("Compressing images", completed: completed, total: total)
+        case let .verifyingPages(completed, total):
+            countedProgress("Verifying pages", completed: completed, total: total)
+        case .verifyingDetails:
+            ProgressView("Verifying forms and bookmarks…")
+        }
+    }
+
+    private func countedProgress(_ title: String, completed: Int, total: Int) -> some View {
+        ProgressView(value: Double(completed), total: Double(total)) {
+            HStack {
+                Text(title)
+                Spacer()
+                Text("\(completed) / \(total)").monospacedDigit()
+            }
+        }
+    }
+
+    private func formattedSize(_ count: Int) -> String {
+        ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .file)
     }
 }
 

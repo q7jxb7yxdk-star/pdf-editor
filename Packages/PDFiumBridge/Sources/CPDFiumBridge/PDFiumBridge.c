@@ -9,6 +9,7 @@
 #include <PDFium/fpdfview.h>
 
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1019,6 +1020,165 @@ bool PEPDFDocumentCopyData(
         outputBytes,
         outputLength
     );
+}
+
+static bool PEVisitImagePlacements(
+    FPDF_PAGEOBJECT object,
+    FS_MATRIX parentMatrix,
+    unsigned int depth,
+    PEPDFImagePlacementVisitor visitor,
+    void* context
+) {
+    if (object == NULL || depth >= 64) {
+        return false;
+    }
+    int type = FPDFPageObj_GetType(object);
+    if (type != FPDF_PAGEOBJ_IMAGE && type != FPDF_PAGEOBJ_FORM) {
+        return true;
+    }
+    FS_MATRIX localMatrix;
+    if (!FPDFPageObj_GetMatrix(object, &localMatrix)) {
+        return false;
+    }
+    FS_MATRIX pageMatrix = PEMatrixMultiply(parentMatrix, localMatrix);
+    if (type == FPDF_PAGEOBJ_FORM) {
+        int count = FPDFFormObj_CountObjects(object);
+        for (int index = 0; index < count; ++index) {
+            if (!PEVisitImagePlacements(
+                FPDFFormObj_GetObject(object, (unsigned long)index),
+                pageMatrix, depth + 1, visitor, context
+            )) {
+                return false;
+            }
+        }
+        return count >= 0;
+    }
+
+    char filter[16] = {0};
+    if (FPDFImageObj_GetImageFilterCount(object) != 1 ||
+        FPDFImageObj_GetImageFilter(object, 0, filter, sizeof(filter)) == 0 ||
+        (strcmp(filter, "DCTDecode") != 0 && strcmp(filter, "FlateDecode") != 0)) {
+        return true;
+    }
+    unsigned long length = FPDFImageObj_GetImageDataRaw(object, NULL, 0);
+    // Keep the temporary buffer bounded for malformed or unusually large streams.
+    if (length == 0 || length > 32UL * 1024 * 1024) {
+        return true;
+    }
+    uint8_t* bytes = (uint8_t*)malloc(length);
+    if (bytes == NULL) {
+        return false;
+    }
+    bool success = FPDFImageObj_GetImageDataRaw(object, bytes, length) == length &&
+        visitor(
+            context, bytes, length,
+            hypot(pageMatrix.a, pageMatrix.b),
+            hypot(pageMatrix.c, pageMatrix.d)
+        );
+    free(bytes);
+    return success;
+}
+
+bool PEPDFPageVisitImagePlacements(
+    PEPDFDocumentRef document,
+    int32_t pageIndex,
+    PEPDFImagePlacementVisitor visitor,
+    void* context
+) {
+    if (visitor == NULL) {
+        return false;
+    }
+    FPDF_PAGE page = PELoadPage(document, pageIndex);
+    if (page == NULL) {
+        return false;
+    }
+    int count = FPDFPage_CountObjects(page);
+    bool success = count >= 0;
+    for (int index = 0; success && index < count; ++index) {
+        success = PEVisitImagePlacements(
+            FPDFPage_GetObject(page, index), kPEIdentityMatrix, 0, visitor, context
+        );
+    }
+    FPDF_ClosePage(page);
+    return success;
+}
+
+static int PEPNGPaeth(int left, int above, int upperLeft) {
+    int estimate = left + above - upperLeft;
+    int leftDistance = abs(estimate - left);
+    int aboveDistance = abs(estimate - above);
+    int upperLeftDistance = abs(estimate - upperLeft);
+    if (leftDistance <= aboveDistance && leftDistance <= upperLeftDistance) {
+        return left;
+    }
+    return aboveDistance <= upperLeftDistance ? above : upperLeft;
+}
+
+static unsigned int PEPNGFilterScore(uint8_t difference) {
+    return difference < 128 ? difference : 256U - difference;
+}
+
+bool PEPDFImageApplyPNGPrediction(
+    const uint8_t* pixels,
+    size_t pixelBytes,
+    size_t bytesPerRow,
+    size_t components,
+    uint8_t* output,
+    size_t outputBytes
+) {
+    if (pixels == NULL || output == NULL || (components != 1 && components != 3) ||
+        bytesPerRow == 0 || bytesPerRow % components != 0 ||
+        pixelBytes == 0 || pixelBytes % bytesPerRow != 0) {
+        return false;
+    }
+    size_t rows = pixelBytes / bytesPerRow;
+    if (rows > SIZE_MAX - pixelBytes || outputBytes != pixelBytes + rows) {
+        return false;
+    }
+
+    for (size_t row = 0; row < rows; ++row) {
+        const uint8_t* current = pixels + row * bytesPerRow;
+        const uint8_t* previous = row > 0 ? current - bytesPerRow : NULL;
+        uint64_t scores[5] = {0};
+        for (size_t column = 0; column < bytesPerRow; ++column) {
+            int value = current[column];
+            int left = column >= components ? current[column - components] : 0;
+            int above = previous != NULL ? previous[column] : 0;
+            int upperLeft = previous != NULL && column >= components ? previous[column - components] : 0;
+            scores[0] += PEPNGFilterScore((uint8_t)value);
+            scores[1] += PEPNGFilterScore((uint8_t)(value - left));
+            scores[2] += PEPNGFilterScore((uint8_t)(value - above));
+            scores[3] += PEPNGFilterScore((uint8_t)(value - (left + above) / 2));
+            scores[4] += PEPNGFilterScore((uint8_t)(value - PEPNGPaeth(left, above, upperLeft)));
+        }
+        uint8_t filter = 0;
+        for (uint8_t candidate = 1; candidate < 5; ++candidate) {
+            if (scores[candidate] < scores[filter]) {
+                filter = candidate;
+            }
+        }
+
+        uint8_t* destination = output + row * (bytesPerRow + 1);
+        *destination++ = filter;
+        if (filter == 0) {
+            memcpy(destination, current, bytesPerRow);
+            continue;
+        }
+        for (size_t column = 0; column < bytesPerRow; ++column) {
+            int left = column >= components ? current[column - components] : 0;
+            int above = previous != NULL ? previous[column] : 0;
+            int upperLeft = previous != NULL && column >= components ? previous[column - components] : 0;
+            int prediction;
+            switch (filter) {
+                case 1: prediction = left; break;
+                case 2: prediction = above; break;
+                case 3: prediction = (left + above) / 2; break;
+                default: prediction = PEPNGPaeth(left, above, upperLeft); break;
+            }
+            destination[column] = (uint8_t)(current[column] - prediction);
+        }
+    }
+    return true;
 }
 
 int32_t PEPDFPageObjectCount(PEPDFDocumentRef document, int32_t pageIndex) {

@@ -275,7 +275,7 @@ nonisolated struct PDFFormFieldTreeWriter {
     private static func pdfString(_ value: String) -> String {
         "<FEFF" + value.utf16.map { String(format: "%04X", $0) }.joined() + ">"
     }
-    private static func set(_ key: String, _ value: String?, in dictionary: [UInt8]) throws -> [UInt8] {
+    fileprivate static func set(_ key: String, _ value: String?, in dictionary: [UInt8]) throws -> [UInt8] {
         try setBytes(key, value.map { Array($0.utf8) }, in: dictionary)
     }
     private static func setBytes(_ key: String, _ value: [UInt8]?, in dictionary: [UInt8]) throws -> [UInt8] {
@@ -288,6 +288,359 @@ nonisolated struct PDFFormFieldTreeWriter {
         return result
     }
 }
+
+nonisolated struct PDFImageCompressionSource {
+    enum Encoding {
+        case jpeg
+        case flate
+    }
+
+    let data: Data
+    let width: Int
+    let height: Int
+    let components: Int
+    let encoding: Encoding
+    let isMasked: Bool
+    let iccProfile: PDFImageICCProfile?
+    let canReencodeAsJPEG: Bool
+}
+
+nonisolated enum PDFImageCompressionCandidate {
+    case jpeg(data: Data, width: Int, height: Int)
+    case deflatedJPEG(Data)
+    case flate(data: Data, usesPNGPredictor: Bool)
+}
+
+nonisolated struct PDFImageICCProfile {
+    let data: Data
+    let isFlateEncoded: Bool
+}
+
+/// Rewrite qualifying image streams in a classic PDF without regenerating
+/// page content, annotations, actions, or other document objects.
+nonisolated struct PDFImageStreamRewriter {
+    private enum ImageColorSpace {
+        case deviceRGB
+        case deviceGray
+        case icc(FormPDFReference)
+    }
+
+    private struct ImageStream {
+        let dictionary: [UInt8]
+        let dictionaryStart: Int
+        let payload: Range<Int>
+        let width: Int
+        let height: Int
+        let components: Int
+        let encoding: PDFImageCompressionSource.Encoding
+        let colorSpace: ImageColorSpace
+        let softMask: FormPDFReference?
+    }
+
+    func rewrite(
+        _ data: Data,
+        onImageProgress: (_ completed: Int, _ total: Int) -> Void,
+        candidatesForImage: (_ image: PDFImageCompressionSource) throws -> [PDFImageCompressionCandidate]
+    ) throws -> Data? {
+        try Task.checkCancellation()
+        let data = data.startIndex == 0 ? data : Data(data)
+        let source = [UInt8](data)
+        guard let xref = try? FormCrossReference(source: source),
+              xref.encryptionReference == nil,
+              FormPDFDictionaryEditor.hasUniqueUnescapedKeys(in: xref.trailer),
+              FormPDFDictionaryEditor.rawValue(named: "Prev", in: xref.trailer) == nil,
+              xref.entries.count == xref.size,
+              xref.entries[0]?.offset == -1 else {
+            return nil
+        }
+        let active = xref.entries.filter { $0.value.offset >= 0 }
+            .sorted { $0.value.offset < $1.value.offset }
+        guard let first = active.first,
+              let last = active.last, last.value.offset < xref.startXRef,
+              let root = xref.entries[xref.root.objectNumber],
+              root.offset >= 0, root.generation == xref.root.generation else {
+            return nil
+        }
+        let resolver = FormObjectResolver(source: source, entries: xref.entries)
+        let firstReference = FormPDFReference(objectNumber: first.key, generation: first.value.generation)
+        guard let firstObject = try? resolver.object(firstReference),
+              FormPDFDictionaryEditor.rawValue(named: "Linearized", in: firstObject.body) == nil else {
+            return nil
+        }
+
+        var masks = Set<FormPDFReference>()
+        var compatibleSoftMasks: [FormPDFReference: (width: Int, height: Int)] = [:]
+        var streams: [FormPDFReference: ImageStream] = [:]
+        for index in active.indices {
+            try Task.checkCancellation()
+            let entry = active[index]
+            let next = index + 1 < active.count ? active[index + 1].value.offset : xref.startXRef
+            guard entry.value.offset < next else { return nil }
+            let reference = FormPDFReference(objectNumber: entry.key, generation: entry.value.generation)
+            guard var scanner = try? resolver.bodyScanner(reference) else { return nil }
+            let dictionaryStart = scanner.index
+            let startsWithDictionary = scanner.readToken() == "<<"
+            scanner.index = dictionaryStart
+            if !startsWithDictionary {
+                guard scanner.consumeValue() != nil,
+                      scanner.readToken() == "endobj", scanner.index <= next else { return nil }
+                continue
+            }
+            guard let dictionary = scanner.readCompoundValue(), scanner.index <= next else { return nil }
+            let afterDictionary = scanner.index
+            let followingToken = scanner.readToken()
+            if followingToken == "endobj", scanner.index <= next { continue }
+            scanner.index = afterDictionary
+            guard followingToken == "stream",
+                  let payload = try? resolver.streamPayload(
+                    dictionary: dictionary, scanner: &scanner, resolvesIndirectLength: true
+                  ),
+                  scanner.readToken() == "endobj", scanner.index <= next else { return nil }
+            guard FormPDFDictionaryEditor.name(named: "Subtype", in: dictionary) == "Image" else { continue }
+            guard FormPDFDictionaryEditor.hasUniqueUnescapedKeys(in: dictionary) else { return nil }
+            for key in ["Mask", "SMask"] {
+                if let mask = FormPDFDictionaryEditor.reference(named: key, in: dictionary) {
+                    masks.insert(mask)
+                }
+            }
+            guard directInteger("BitsPerComponent", in: dictionary) == 8,
+                  let width = directInteger("Width", in: dictionary), width > 0,
+                  let height = directInteger("Height", in: dictionary), height > 0,
+                  ["Mask", "ImageMask", "SMaskInData", "Decode", "DecodeParms", "Alternates", "F",
+                   "FFilter", "FDecodeParms", "Matte"]
+                    .allSatisfy({ FormPDFDictionaryEditor.rawValue(named: $0, in: dictionary) == nil }),
+                  let colorSpace = imageColorSpace(dictionary),
+                  let components = colorComponentCount(colorSpace, resolver: resolver) else {
+                continue
+            }
+            let softMask = FormPDFDictionaryEditor.reference(named: "SMask", in: dictionary)
+            guard softMask != nil || FormPDFDictionaryEditor.rawValue(named: "SMask", in: dictionary) == nil else {
+                continue
+            }
+            let encoding: PDFImageCompressionSource.Encoding
+            switch FormPDFDictionaryEditor.name(named: "Filter", in: dictionary) {
+            case "DCTDecode":
+                encoding = .jpeg
+            case "FlateDecode":
+                if case .deviceGray = colorSpace, softMask == nil {
+                    compatibleSoftMasks[reference] = (width, height)
+                }
+                encoding = .flate
+            default:
+                continue
+            }
+            streams[reference] = ImageStream(
+                dictionary: dictionary, dictionaryStart: dictionaryStart, payload: payload,
+                width: width, height: height, components: components, encoding: encoding,
+                colorSpace: colorSpace, softMask: softMask
+            )
+        }
+
+        var output = Data()
+        var offsets: [Int: Int] = [:]
+        var unchangedStart = 0
+        var savedBytes = 0
+        let totalImages = streams.keys.lazy.filter { !masks.contains($0) }.count
+        var completedImages = 0
+        if totalImages > 0 {
+            onImageProgress(completedImages, totalImages)
+        }
+        let streamMarker = Array("\nstream\n".utf8)
+        for entry in active {
+            try Task.checkCancellation()
+            offsets[entry.key] = entry.value.offset - savedBytes
+            let reference = FormPDFReference(objectNumber: entry.key, generation: entry.value.generation)
+            guard !masks.contains(reference), let image = streams[reference] else { continue }
+            try autoreleasepool {
+                guard let source = compressionSource(
+                    for: image, in: data, resolver: resolver, compatibleSoftMasks: compatibleSoftMasks
+                ) else { return }
+                let oldLength = image.payload.upperBound - image.dictionaryStart
+                var shortestLength = oldLength
+                var best: (dictionary: [UInt8], data: Data)?
+                for candidate in try candidatesForImage(source) {
+                    guard let replacement = try replacement(for: candidate, of: image, source: source) else { continue }
+                    let newLength = replacement.dictionary.count + streamMarker.count + replacement.data.count
+                    if newLength < shortestLength {
+                        best = replacement
+                        shortestLength = newLength
+                    }
+                }
+                guard let best else { return }
+
+                output.append(data[unchangedStart..<image.dictionaryStart])
+                output.append(contentsOf: best.dictionary)
+                output.append(contentsOf: streamMarker)
+                output.append(best.data)
+                unchangedStart = image.payload.upperBound
+                savedBytes += oldLength - shortestLength
+            }
+            completedImages += 1
+            onImageProgress(completedImages, totalImages)
+        }
+        guard savedBytes > 0 else { return nil }
+        output.append(data[unchangedStart..<xref.startXRef])
+        try appendCrossReference(xref, offsets: offsets, to: &output)
+        return output.count < data.count ? output : nil
+    }
+
+    private func compressionSource(
+        for image: ImageStream, in data: Data, resolver: FormObjectResolver,
+        compatibleSoftMasks: [FormPDFReference: (width: Int, height: Int)]
+    ) -> PDFImageCompressionSource? {
+        let payload = data[image.payload]
+        if image.encoding == .jpeg, !payload.starts(with: [0xFF, 0xD8]) { return nil }
+
+        let hasCompatibleMask: Bool
+        if let mask = image.softMask {
+            let size = compatibleSoftMasks[mask]
+            hasCompatibleMask = size?.width == image.width && size?.height == image.height
+        } else {
+            hasCompatibleMask = true
+        }
+
+        let profile: PDFImageICCProfile?
+        let hasSupportedColorSpace: Bool
+        if image.encoding == .flate, case let .icc(reference) = image.colorSpace {
+            profile = iccProfile(reference, components: image.components, resolver: resolver, data: data)
+            hasSupportedColorSpace = profile != nil
+        } else {
+            profile = nil
+            hasSupportedColorSpace = true
+        }
+        let canReencodeAsJPEG = hasCompatibleMask && hasSupportedColorSpace && (
+            image.encoding == .jpeg || FormPDFDictionaryEditor.rawValue(named: "ColorTransform", in: image.dictionary) == nil
+        )
+        return PDFImageCompressionSource(
+            data: payload, width: image.width, height: image.height, components: image.components,
+            encoding: image.encoding, isMasked: image.softMask != nil, iccProfile: profile,
+            canReencodeAsJPEG: canReencodeAsJPEG
+        )
+    }
+
+    private func replacement(
+        for candidate: PDFImageCompressionCandidate, of image: ImageStream, source: PDFImageCompressionSource
+    ) throws -> (dictionary: [UInt8], data: Data)? {
+        var dictionary = image.dictionary
+        let replacementData: Data
+        switch candidate {
+        case let .jpeg(data, width, height):
+            guard source.canReencodeAsJPEG,
+                  width > 0, width <= image.width, height > 0, height <= image.height,
+                  !source.isMasked || (width == image.width && height == image.height),
+                  data.starts(with: [0xFF, 0xD8]) else { return nil }
+            if source.encoding == .flate {
+                dictionary = try PDFFormFieldTreeWriter.set("Filter", "/DCTDecode", in: dictionary)
+            }
+            if width != image.width {
+                dictionary = try PDFFormFieldTreeWriter.set("Width", String(width), in: dictionary)
+            }
+            if height != image.height {
+                dictionary = try PDFFormFieldTreeWriter.set("Height", String(height), in: dictionary)
+            }
+            dictionary = try PDFFormFieldTreeWriter.set("ColorTransform", nil, in: dictionary)
+            replacementData = data
+        case let .deflatedJPEG(data):
+            guard source.encoding == .jpeg else { return nil }
+            dictionary = try PDFFormFieldTreeWriter.set("Filter", "[/FlateDecode /DCTDecode]", in: dictionary)
+            replacementData = data
+        case let .flate(data, usesPNGPredictor):
+            guard source.encoding == .flate else { return nil }
+            if usesPNGPredictor {
+                let parameters = "<< /Predictor 15 /Colors \(image.components) /BitsPerComponent 8 /Columns \(image.width) >>"
+                dictionary = try PDFFormFieldTreeWriter.set("DecodeParms", parameters, in: dictionary)
+            }
+            replacementData = data
+        }
+        guard !replacementData.isEmpty else { return nil }
+        dictionary = try PDFFormFieldTreeWriter.set("Length", String(replacementData.count), in: dictionary)
+        return (dictionary, replacementData)
+    }
+
+    private func directInteger(_ key: String, in dictionary: [UInt8]) -> Int? {
+        guard let value = FormPDFDictionaryEditor.rawValue(named: key, in: dictionary) else { return nil }
+        var scanner = FormPDFByteScanner(bytes: value)
+        guard let number = scanner.readToken().flatMap(Int.init), scanner.readToken() == nil else { return nil }
+        return number
+    }
+
+    private func imageColorSpace(_ dictionary: [UInt8]) -> ImageColorSpace? {
+        guard let color = FormPDFDictionaryEditor.rawValue(named: "ColorSpace", in: dictionary) else { return nil }
+        var scanner = FormPDFByteScanner(bytes: color)
+        let name = scanner.readToken()
+        if name == "/DeviceRGB" { return scanner.readToken() == nil ? .deviceRGB : nil }
+        if name == "/DeviceGray" { return scanner.readToken() == nil ? .deviceGray : nil }
+        guard name == "[", scanner.readToken() == "/ICCBased",
+              let number = scanner.readToken().flatMap(Int.init),
+              let generation = scanner.readToken().flatMap(Int.init), scanner.readToken() == "R",
+              scanner.readToken() == "]", scanner.readToken() == nil else {
+            return nil
+        }
+        return .icc(FormPDFReference(objectNumber: number, generation: generation))
+    }
+
+    private func colorComponentCount(_ colorSpace: ImageColorSpace, resolver: FormObjectResolver) -> Int? {
+        switch colorSpace {
+        case .deviceRGB:
+            return 3
+        case .deviceGray:
+            return 1
+        case let .icc(reference):
+            guard let profile = try? resolver.object(reference),
+                  let components = directInteger("N", in: profile.body), components == 1 || components == 3,
+                  FormPDFDictionaryEditor.rawValue(named: "Range", in: profile.body) == nil else { return nil }
+            return components
+        }
+    }
+
+    private func iccProfile(
+        _ reference: FormPDFReference, components: Int, resolver: FormObjectResolver, data: Data
+    ) -> PDFImageICCProfile? {
+        guard var scanner = try? resolver.bodyScanner(reference),
+              let dictionary = scanner.readCompoundValue(),
+              FormPDFDictionaryEditor.hasUniqueUnescapedKeys(in: dictionary),
+              directInteger("N", in: dictionary) == components,
+              ["Range", "DecodeParms", "F", "FFilter", "FDecodeParms"]
+                .allSatisfy({ FormPDFDictionaryEditor.rawValue(named: $0, in: dictionary) == nil }),
+              let payload = try? resolver.streamPayload(
+                dictionary: dictionary, scanner: &scanner, resolvesIndirectLength: true
+              ) else { return nil }
+        let flateEncoded = FormPDFDictionaryEditor.name(named: "Filter", in: dictionary) == "FlateDecode"
+        guard flateEncoded || FormPDFDictionaryEditor.rawValue(named: "Filter", in: dictionary) == nil else {
+            return nil
+        }
+        return PDFImageICCProfile(data: data[payload], isFlateEncoded: flateEncoded)
+    }
+
+    private func appendCrossReference(
+        _ xref: FormCrossReference, offsets: [Int: Int], to output: inout Data
+    ) throws {
+        let start = output.count
+        output.append(contentsOf: "xref\n0 \(xref.size)\n".utf8)
+        let freeNumbers = xref.entries.keys.filter { offsets[$0] == nil }.sorted()
+        var freeIndex = 0
+        for number in 0..<xref.size {
+            guard let entry = xref.entries[number] else { throw PDFFormFieldTreeError.invalidStructure }
+            let value: Int
+            let state: String
+            if let offset = offsets[number] {
+                value = offset
+                state = "n"
+            } else {
+                freeIndex += 1
+                value = freeIndex < freeNumbers.count ? freeNumbers[freeIndex] : 0
+                state = "f"
+            }
+            guard value < 10_000_000_000 else { throw PDFFormFieldTreeError.invalidStructure }
+            let generation = number == 0 ? 65535 : entry.generation
+            output.append(contentsOf: String(format: "%010lld %05d %@ \n", Int64(value), generation, state).utf8)
+        }
+        output.append(contentsOf: "trailer\n".utf8)
+        output.append(contentsOf: xref.trailer)
+        output.append(contentsOf: "\nstartxref\n\(start)\n%%EOF\n".utf8)
+    }
+}
+
 nonisolated private struct FormPDFReference: Hashable {
     let objectNumber: Int
     let generation: Int
@@ -310,6 +663,7 @@ nonisolated private struct FormCrossReference {
     let root: FormPDFReference
     let size: Int
     let startXRef: Int
+    let trailer: [UInt8]
     let infoValue: [UInt8]?
     let identifierValue: [UInt8]?
     let encryptionReference: FormPDFReference?
@@ -355,6 +709,7 @@ nonisolated private struct FormCrossReference {
             throw PDFFormFieldTreeError.invalidStructure
         }
         self.size = size
+        self.trailer = trailer
         infoValue = FormPDFDictionaryEditor.rawValue(named: "Info", in: trailer)
         identifierValue = FormPDFDictionaryEditor.rawValue(named: "ID", in: trailer)
         encryptionReference = FormPDFDictionaryEditor.reference(named: "Encrypt", in: trailer)
@@ -418,22 +773,12 @@ nonisolated private struct FormObjectResolver {
     let entries: [Int: (offset: Int, generation: Int)]
 
     func object(_ reference: FormPDFReference) throws -> FormPDFIndirectObject {
-        guard let entry = entries[reference.objectNumber],
-              entry.generation == reference.generation,
-              source.indices.contains(entry.offset) else {
-            throw PDFFormFieldTreeError.invalidStructure
-        }
-        var scanner = FormPDFByteScanner(bytes: source, index: entry.offset)
-        guard scanner.readToken() == String(reference.objectNumber),
-              scanner.readToken() == String(reference.generation),
-              scanner.readToken() == "obj",
-              let body = scanner.readCompoundValue() else {
-            throw PDFFormFieldTreeError.invalidStructure
-        }
+        var scanner = try bodyScanner(reference)
+        guard let body = scanner.readCompoundValue() else { throw PDFFormFieldTreeError.invalidStructure }
         return FormPDFIndirectObject(reference: reference, body: body)
     }
 
-    func streamObject(_ reference: FormPDFReference) throws -> FormPDFStreamObject? {
+    func bodyScanner(_ reference: FormPDFReference) throws -> FormPDFByteScanner {
         guard let entry = entries[reference.objectNumber],
               entry.generation == reference.generation,
               source.indices.contains(entry.offset) else {
@@ -442,10 +787,25 @@ nonisolated private struct FormObjectResolver {
         var scanner = FormPDFByteScanner(bytes: source, index: entry.offset)
         guard scanner.readToken() == String(reference.objectNumber),
               scanner.readToken() == String(reference.generation),
-              scanner.readToken() == "obj",
-              let dictionary = scanner.readCompoundValue() else {
+              scanner.readToken() == "obj" else {
             throw PDFFormFieldTreeError.invalidStructure
         }
+        scanner.skipWhitespaceAndComments()
+        return scanner
+    }
+
+    func streamObject(_ reference: FormPDFReference) throws -> FormPDFStreamObject? {
+        var scanner = try bodyScanner(reference)
+        guard let dictionary = scanner.readCompoundValue() else {
+            throw PDFFormFieldTreeError.invalidStructure
+        }
+        guard let payload = try streamPayload(dictionary: dictionary, scanner: &scanner) else { return nil }
+        return FormPDFStreamObject(dictionary: dictionary, data: Array(source[payload]))
+    }
+
+    func streamPayload(
+        dictionary: [UInt8], scanner: inout FormPDFByteScanner, resolvesIndirectLength: Bool = false
+    ) throws -> Range<Int>? {
         scanner.skipWhitespaceAndComments()
         guard scanner.readToken() == "stream" else { return nil }
         var start = scanner.index
@@ -458,7 +818,13 @@ nonisolated private struct FormObjectResolver {
         } else {
             throw PDFFormFieldTreeError.invalidStructure
         }
-        guard let rawLength = FormPDFDictionaryEditor.rawValue(named: "Length", in: dictionary) else {
+        let rawLength: [UInt8]?
+        if resolvesIndirectLength, let reference = FormPDFDictionaryEditor.reference(named: "Length", in: dictionary) {
+            rawLength = try object(reference).body
+        } else {
+            rawLength = FormPDFDictionaryEditor.rawValue(named: "Length", in: dictionary)
+        }
+        guard let rawLength else {
             throw PDFFormFieldTreeError.invalidStructure
         }
         var lengthScanner = FormPDFByteScanner(bytes: rawLength)
@@ -468,14 +834,11 @@ nonisolated private struct FormObjectResolver {
             throw PDFFormFieldTreeError.invalidStructure
         }
         let end = start + length
-        var tail = FormPDFByteScanner(bytes: source, index: end)
-        guard tail.readToken() == "endstream" else {
+        scanner.index = end
+        guard scanner.readToken() == "endstream" else {
             throw PDFFormFieldTreeError.invalidStructure
         }
-        return FormPDFStreamObject(
-            dictionary: dictionary,
-            data: Array(source[start..<end])
-        )
+        return start..<end
     }
 }
 
@@ -515,6 +878,18 @@ nonisolated private struct FormPageTreeReader {
 }
 
 nonisolated private enum FormPDFDictionaryEditor {
+    static func hasUniqueUnescapedKeys(in dictionary: [UInt8]) -> Bool {
+        var scanner = FormPDFByteScanner(bytes: dictionary)
+        guard scanner.readToken() == "<<" else { return false }
+        var keys = Set<String>()
+        while let key = scanner.readToken() {
+            if key == ">>" { return scanner.readToken() == nil }
+            guard key.first == "/", !key.contains("#"), keys.insert(key).inserted,
+                  scanner.consumeValue() != nil else { return false }
+        }
+        return false
+    }
+
     static func reference(named name: String, in dictionary: [UInt8]) -> FormPDFReference? {
         guard let raw = rawValue(named: name, in: dictionary) else { return nil }
         var scanner = FormPDFByteScanner(bytes: raw)

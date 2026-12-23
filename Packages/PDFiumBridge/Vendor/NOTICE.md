@@ -1,17 +1,14 @@
 # PDFium binary provenance
 
-- PDFium branch: `chromium/7811`
-- PDFium revision: `9e5d491ff73630b6a423689698290650050e7b3f`
-- Original full build date: 2026-08-29
-- Build tooling: Xcode 26.5 SDKs for the original four-slice build; Xcode 26.6
-  (17F113) with iOS SDK 26.5 (23F81a) for the 2026-09-14 iOS device rebuild
-  and macOS SDK 26.5 (25F70) for the 2026-09-14 macOS rebuild, both with
-  matching dSYMs,
-  `depot_tools` revision
-  `f70835271105ca56d2cd5382a0118152bc2bdeea`, and
+- PDFium branch: `chromium/8206`
+- PDFium revision: `9469fd74d12d2ed03cbbf600962d95cb032bf7b9`
+- Full build date: 2026-12-14
+- Build tooling: Xcode 27.2 (27B52) with the macOS, iOS, and iOS Simulator
+  27.2 SDKs, `depot_tools` revision
+  `d0eecf0083822e749af55b64cdb0cd18e4c85520`, and
   `bblanchon/pdfium-binaries` revision
-  `cf2b11286a7960c39eb75c736910c999696b91a7`
-- Local build patch: `Fork/pdfium-clang-rt-pinned.patch`
+  `eef255536b8752cbf8f71ea48e038a9e6d9e36f7`
+- Pinned build patch: `Fork/pdfium-clang-rt-pinned.patch`
 - Local PDFium source patches, in application order:
   `Fork/pdfium-form-xobject-cow.patch`,
   `Fork/pdfium-phase3-object-editing.patch`,
@@ -21,34 +18,28 @@
 
 Framework binary SHA-256 values after universal-slice assembly and signing:
 
-- iOS device: `e2365842ce61bec3d7eafd36d4711bfcb9912882194d3d1b6856ea20a6e17ad1`
-- iOS Simulator: `fa7e53466910f2dddc7bc4f5502f594480c34c3fd74487220fedb308d081bb51`
-- Mac Catalyst: `22762a7be35cb33c45ad7c7de94bc80ee9e836e3409ea7373dafb01966e43f24`
-- macOS: `db4cdeac426906811a9511e66e2b608a0fc69af7cbf8f91ce8f462dfa87b2f83`
+- iOS device: `cdb29799da6e7da3a174eca93e399c82fe38095d54fcc58513552eaa8c10b011`
+- iOS Simulator: `f0c819750419c46527dfc4f74ee1adb2b131acb14941b5b985f441bebe323c30`
+- Mac Catalyst: `5ba415e079b69bd8784a08dc93c7f5169ecf4de768567eec9382667349d07b6b`
+- macOS: `2c85c7b5ef1958c505dba0835aaba4b2080fc44514b9a901934e6725391cdba8`
 
 Each framework slice uses the three-component bundle build version
-`144.0.7811` and includes a `PrivacyInfo.xcprivacy` file declaring no tracking
+`161.0.8206` and includes a `PrivacyInfo.xcprivacy` file declaring no tracking
 or data collection. The manifest records the bundled library's file-metadata
-API category for app-container and user-selected files. The hashes above cover
-the binaries after the framework resources were updated and each bundle was
-ad-hoc signed again on 2026-09-14.
+API category for app-container and user-selected files. All four frameworks
+were locally ad-hoc signed and verified with `codesign --verify --strict`.
 
-The iOS device slice was rebuilt from the same pinned, patched source on
-2026-09-14 with full DWARF information. Its XCFramework entry includes
-`DebugSymbolsPath = dSYMs`; the bundled `PDFium.framework.dSYM` has the same
-arm64 UUID as the framework binary. Its DWARF file SHA-256 is
-`ad1e9e3ad3373484b39966a30dfd546df79e6e6a3f59a60a6e6074244d95e9d2`.
-The macOS universal slice was rebuilt from the same source with line-table
-debug information. Its x86_64 and arm64 UUIDs match the two UUIDs in its
-bundled dSYM, whose DWARF file SHA-256 is
-`1b762e90c344be30140243cc9c6c39a7125fbb040c777b8e1033ac82f25bc5d2`.
-The Simulator and Mac Catalyst binaries remain byte-for-byte identical to the
-original Xcode 26.5 build.
+The iOS device build uses full DWARF information. The macOS universal build
+uses line-table debug information. Both XCFramework entries include
+`DebugSymbolsPath = dSYMs`, and every architecture's UUID matches its
+bundled `PDFium.framework.dSYM`. DWARF file SHA-256 values:
 
-PDFium's top-level BSD-style license and the complete generated notices for the
-seven compiled dependencies in the shipping `//:pdfium` graph are included in
-`PDF Editor/THIRD_PARTY_NOTICES.txt`. The generation inputs, tool revision,
+- iOS device: `9b2593df16b98b223fa7b465120e7a690fe0f6cedfa0aeeb367574157b749fab`
+- macOS: `c145ffb2b8ce5ee0504c59d038eec49ccd896aeb83cb0ca04ce7324668030086`
+
+PDFium's top-level BSD-style license and the generated notices for the
+eleven compiled dependencies in the shipping `//:pdfium` graph are included
+in `PDF Editor/THIRD_PARTY_NOTICES.txt`. Generation inputs, tool revision,
 cross-slice comparison, adaptations, and output hash are recorded in the root
-`THIRD_PARTY_NOTICES.md`. This fork is pinned for development and regression
-testing; updating it requires regenerated notices plus checksum,
-exported-symbol, platform, build, and corpus verification.
+`THIRD_PARTY_NOTICES.md`. Updating this fork requires regenerated notices plus
+checksum, exported-symbol, platform, build, and corpus verification.

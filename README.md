@@ -32,6 +32,7 @@ This repository uses the following terms:
 - Merge another PDF at the end of the open document, including a password-protected source after password entry. Imported pages preserve their existing embedded fonts and visual appearance.
 - Extract any page directly from its thumbnail. Extracted pages preserve the source page's embedded fonts and visual appearance.
 - Export the current page or every page as separate PNG or JPEG files at 72, 144, or 300 DPI, with 300 DPI selected by default. Image export renders the PDF crop box with page rotation, reports per-page progress, supports cancellation between pages, commits pending inline text first, and uses sortable `page-0001` filenames for multi-page output. The macOS options sheet uses a compact two-column layout with aligned format, page-scope, and resolution controls.
+- Use **Tools → Export PDF to → Compress PDF** to save a smaller copy of the open document, including pending edits. **Standard** targets 300 ppi with JPEG quality 0.85, and **Stronger** targets 200 ppi with JPEG quality 0.75. Both try lossless compression for eligible images and can reduce image quality when lossy recompression produces a smaller result. Choose **Save Copy…** when the verified result is smaller. The open document keeps its current save destination. Password-protected and digitally signed PDFs are excluded, and unsupported PDF structures or images may yield no smaller copy.
 - Inspect recursively discovered page objects, including objects nested in Form XObjects.
 - Add text and images; replace existing text and images; move, scale, rotate, reorder, and delete supported page objects. Text and image objects can be targeted directly on the document without first enabling a separate object-editing mode. On macOS, single-clicking or dragging original selectable text remains in PDFKit's native selection path, including selections across whitespace and adjacent text runs; double-clicking activates inline editing. If background PDFium inspection has not yet resolved the page object, the PDFKit word selection supplies the initial editor position and visible selection outline until the object arrives. The macOS editor removes FreeText-only content padding, expands its dashed selection outline as the live text frame changes, and aligns the first glyph's ink edge and baseline with the original PDF text bounds. Non-text objects continue to use screen-space hit testing for direct selection. On iOS, taps use screen-space hit testing to select objects and double-taps activate type-specific editing. The app-owned activation recognizer takes priority over PDFKit's double-tap zoom, retains the original page-space touch position, prefers a directly hit PDFium text object, and accepts PDFKit word-selection fallback only near the touch. This prevents a double-tap from opening a visually distant text run. Existing-text editing starts with a zero-length insertion cursor at the end instead of selecting the whole run. Pending macOS multi-line text uses its rendered layout for hit testing and copying; double-clicking a pending line reopens the editor with the insertion cursor at that line's clicked word. The first committed inline edit remains visible through a noneditable staged-text overlay on macOS and iOS. Starting a macOS scroll commits the active inline edit and clears its object selection before PDFKit processes the scroll event. Leaving an inline text editor stages the replacement in memory; PDFium applies staged text only when the user selects Save, and iOS does not auto-save inline edits.
 - Inspect the current page on a background PDFium handle, reuse a cached snapshot when the current page is already cached, and prefetch the next page without making PDFKit wait before displaying or scrolling the document. Locked documents skip this background object scan until a password has been supplied, so opening a protected PDF presents the password-required view without surfacing a premature invalid-password alert. Each display scan loads the native page once and batch-collects recursive object paths and lightweight display metadata, avoiding a full page parse for every object. Stale page requests are cancelled or discarded, and PDFium calls are serialized because the library is not treated as thread-safe.
@@ -71,14 +72,17 @@ This repository uses the following terms:
 
 The local package separately declares iOS 17 and macOS 14 minimum platforms, but the application target's effective minimum versions are iOS 26.0 and macOS 26.0.
 
+The app target is configured as version 1.2.1, build 20261223.
+
 ### Dependencies
 
 - Apple frameworks: SwiftUI, Combine, PDFKit, Vision, CoreText, CoreGraphics, ImageIO, Uniform Type Identifiers, and AppKit or UIKit depending on the platform.
 - `Packages/PDFiumBridge`: a local Swift package containing a C bridge and a checked-in PDFium XCFramework.
-- PDFium `chromium/7811`, revision `9e5d491ff73630b6a423689698290650050e7b3f`, with the pinned build patch and three local source patches documented under `Packages/PDFiumBridge/Vendor/Fork/`.
+- PDFium `chromium/8206`, revision `9469fd74d12d2ed03cbbf600962d95cb032bf7b9`, with the pinned build patch and three local source patches documented under `Packages/PDFiumBridge/Vendor/Fork/`.
+- Swift Certificates 1.22.0 for PDF signing, with Swift ASN.1 1.7.6 and Swift Crypto 5.2.0. Xcode resolves these Swift packages using `Package.resolved`.
 - Noto Sans CJK Traditional Chinese Regular, bundled for Unicode text and OCR layers.
 
-There is no remote package dependency, CocoaPods configuration, dependency lockfile, or dependency installation script. The PDFium binary dependency is already present in the repository.
+The PDFium XCFramework is checked into the repository. The current binaries were built with Xcode 27.2 and the 27.2 SDKs. The [PDFium provenance notes](Packages/PDFiumBridge/Vendor/NOTICE.md) record the toolchain, checksums, and bundled debug symbols.
 
 ## Installation and setup
 
@@ -203,6 +207,8 @@ Third-party licensing is documented separately:
   checked-in framework hashes.
 
 ## Verification status
+
+PDF compression is connected to the export tools in source. The options sheet, cancellation, copy export, and output quality on representative PDFs still require manual app verification.
 
 On 2026-10-04, the user verified smooth macOS comment icons at enlarged zoom, with no gray/black stepped outline, and successful Save, close, and reopen without the previous crash. The user also verified normal window display for an unmodified PDF and normal opening of a second document tab without the layout/constraint breakpoints triggering. Document windows disable SwiftUI hosting size constraints and AppKit automatic tabbing while retaining explicit document grouping. Codex ran Swift syntax parsing and `git diff --check`; it did not run Xcode builds or tests. Printing, thumbnail/image-export output, other PDF readers, and iOS behavior remain separate manual checks.
 

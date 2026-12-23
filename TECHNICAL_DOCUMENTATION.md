@@ -129,6 +129,9 @@ There is protocol-based engine separation, but no application-level dependency-i
 | `PDF Editor/Services/PDFIncrementalBookmarkWriter.swift` | Classic-xref incremental outline/catalog writer; appends bookmark revisions without replacing the input byte prefix. |
 | `PDF Editor/Services/PDFPageResourceIntegrityService.swift` | Reads page ColorSpace, Pattern, and Shading resource counts and rejects candidates that lose those resources. |
 | `PDF Editor/Services/PlatformImageConverter.swift` | ImageIO decode, size limiting, orientation handling, BGRA conversion, and alpha unpremultiplication. |
+| `PDF Editor/Services/PDFCompressionService.swift` | Compression presets, PDFium image-placement scan, smaller-copy generation, and PDFKit round-trip checks. |
+| `PDF Editor/Services/PDFCompressionCache.swift` | Bounded, sheet-scoped cache of lossless image candidates. |
+| `PDF Editor/Services/PDFCompressionLinkVerification.swift` | Compares PDFKit link annotations and their destinations after compression. |
 | `PDF Editor/Services/PDFPageImageExporter.swift` | Sequential crop-box page rendering, rotation-aware DPI sizing, PNG/JPEG encoding, cancellation, progress, and per-page resource limits. |
 | `PDF Editor/Services/VisionOCRService.swift` | Selectable-text policy, rendering, Vision recognition, batch processing, and rotation-aware coordinate conversion. |
 
@@ -238,7 +241,7 @@ Each page fails closed above a 16,384-pixel dimension, 67,108,864 pixels, or 256
 - `PDFEditorDocument.addPlacedFormField` locks the transaction, captures a fresh design session, builds one field through `PDFFormDesignService.fieldForPlacement`, and invokes the existing `applyFormDesign` verification and Undo flow. Text, checkbox and choice-field names avoid existing and hierarchical field names. Radio choices use the requested group name and an unused OptionN value; Dropdown and List Box validate nonempty unique trimmed options plus current/default membership; validation allows the first option to exist by itself while retaining mutual-exclusion and canonical field-tree checks. The canonical writer always emits a choice field's `/DV`, including an explicit empty string when no default is selected. This prevents PDFKit from treating a filled `/V` as the default after reopen, which previously rejected synchronization before a second Dropdown could be placed. Each successful placement is one Undo operation and exits placement. Authored Widgets receive native input before PDF objects beneath them, including scanned-page images. A gesture against a replaced document is discarded; failed verification leaves the live candidate uninstalled. Manual Save retains the existing authored-field reopen checks.
 - Digital Signature Field uses the same direct placement, geometry, deletion, Undo/Redo, and canonical registration transaction with a 180 × 50-point default. It initially writes `/FT /Sig` and deliberately omits `/V` and `/DV`. Signature fields use generated `SignatureN` names, are excluded from ordinary value-edit controls, and do not trigger invalidation consent until a completed signature dictionary and ByteRange are present. Selecting an empty app-authored field exposes Digitally Sign in its canvas action bar. The signing sheet reads one password-protected `.p12` or `.pfx`, reviews the certificate holder, validity, algorithm and SHA-256 fingerprint, accepts an optional reason, then starts the signing transaction. Successful signing dismisses the sheet and immediately presents Save As so the source file is not overwritten implicitly.
 
-- `PDFSigningIdentityService` limits PKCS#12 input to 16 MiB and requires exactly one identity. On macOS 15/iOS 18 and later it passes `kSecImportToMemoryOnly`; it never falls back to the legacy macOS behavior that imports into Keychain. It accepts RSA 2048-8192 or ECDSA P-256/P-384/P-521 signing keys, verifies the private/public key pairing, certificate validity and digital-signature key usage, limits the supplied chain, and retains no password or identity in document/preferences/Undo state. The project pins Apple Swift Certificates 1.20.0. All use of its `@_spi(CMS)` detached-signing API is isolated in `PDFCMSService`; this is package SPI rather than an Apple operating-system private API, but it remains a deliberately isolated source-compatibility risk.
+- `PDFSigningIdentityService` limits PKCS#12 input to 16 MiB and requires exactly one identity. On macOS 15/iOS 18 and later it passes `kSecImportToMemoryOnly`; it never falls back to the legacy macOS behavior that imports into Keychain. It accepts RSA 2048-8192 or ECDSA P-256/P-384/P-521 signing keys, verifies the private/public key pairing, certificate validity and digital-signature key usage, limits the supplied chain, and retains no password or identity in document/preferences/Undo state. The project pins Apple Swift Certificates 1.22.0. All use of its `@_spi(CMS)` detached-signing API is isolated in `PDFCMSService`; this is package SPI rather than an Apple operating-system private API, but it remains a deliberately isolated source-compatibility risk.
 
 - `PDFDigitalSignatureWriter` is append-only and limits input to 256 MiB. Its strict parser accepts classic cross-reference tables only, rejects encryption, hybrid/xref-stream files, XFA, duplicate or ambiguous structures, existing signatures, DocMDP/FieldMDP, field locks/actions and non-app-authored targets. It revises only the selected terminal Widget, AcroForm and Catalog, adds a Unicode-safe CoreText-outline appearance, `/Filter /Adobe.PPKLite`, `/SubFilter /adbe.pkcs7.detached`, UTC signing time, fixed-width `/ByteRange`, and a zero-padded 32 KiB `/Contents` reservation. Placeholder offsets are recorded while writing rather than rediscovered by searching PDF contents. Before returning, it requires the input prefix to be byte-identical, reconstructs the delivered signed ranges, verifies the embedded CMS against the selected leaf certificate as the explicit local anchor, and distinguishes that integrity result from public trust, revocation, timestamping or long-term validity.
 
@@ -289,6 +292,15 @@ Cancellation is checked before rendering, inside the detached recognition task, 
 6. Only after validation, `synchronizeOutline(from:to:)` builds a separate outline tree, remaps local GoTo destinations to existing presentation pages, and installs it on the existing display document. A snapshot mismatch restores the previous root. `sourceData` and the editing session advance without assigning a new `pdfDocument`, so the PDFView document-replacement branch is not invoked for bookmark-only changes. Bookmark Undo/Redo carries `bookmarksOnly: true`; Textbox deletion has a separate verified canonical-document AcroForm Undo/Redo path presented through the macOS live-view swap, while other AcroForm actions retain full-document byte restoration.
 
 Inline renaming is owned by `PDFBookmarksPanel`: the existing Menu's Rename action captures the bookmark, draft title, and source outline snapshots. The row replaces its navigation button with an inline `TextField`, keeping the editor outside the button, and requests focus when the field appears. Return/checkmark commits; macOS Escape/cancel discards. Names are trimmed, blank input is rejected, and an unchanged title exits without a document mutation. The `(PDFBookmarkSnapshot, String) -> Bool` callback delegates persistence and error presentation to `ContentView`; a failure leaves the draft in place. Add and all row Rename/Delete actions are disabled during editing. Because bookmark paths are positional, changes to the outline snapshots cancel editing, and commit also checks the captured snapshots before invoking the callback. Panel disappearance clears the draft. The Rename alert and its shared prompt state have been removed; Add retains its existing alert, and the PDF mutation/verification pipeline is unchanged.
+
+### 4.10 PDF compression and copy export
+
+1. **Tools → Export PDF to → Compress PDF** opens the options sheet. `ContentView` synchronizes AcroForm changes and uses the manual save preparation path when edits are pending. The prepared bytes are used for the copy without installing a save snapshot or adopting the destination as the active document.
+2. `PDFCompressionService` rejects encrypted, locked, signed, or empty input. A cancellable worker scans PDFium image placements, including nested image objects, and accounts for each page's `UserUnit`. Reused image bytes are evaluated against their largest placement on each axis. Lossy JPEG recompression requires a known placement above the selected density target, either 300 ppi at quality 0.85 or 200 ppi at quality 0.75.
+3. `PDFImageStreamRewriter` in `PDFFormFieldTreeWriter.swift` replaces eligible 8-bit JPEG or Flate image streams only when a candidate reduces their serialized size. It preserves other objects and rebuilds the classic cross-reference table. Compatible soft masks keep their bytes and dimensions. The writer requires a supported single-revision classic cross-reference table and skips linearized input. Unsupported structures or a lack of eligible savings can produce no smaller copy.
+4. The options sheet shares a lossless-candidate cache across presets. The cache is scoped to the source bytes, caps storage at 128 MiB and 4,096 entries, and removes its private temporary directory when the source changes or the cache is released.
+5. Before offering export, the service requires a smaller PDF that reopens with matching page count, rotation, media and crop boxes, extracted text, links, annotation types and supported annotation snapshots, AcroForm state, and bookmark snapshots. These checks cover the listed structure and content. Visual quality still needs manual inspection.
+6. **Save Copy…** uses a native save panel on macOS that excludes the active document URL. On iOS/iPadOS, the native document picker exports a temporary file as a copy, and the temporary directory is removed when the picker completes.
 
 ## 5. Core components
 
@@ -448,11 +460,11 @@ Annotation modification dates use `Date()` and PDF document metadata can carry c
 | PDFKit | Apple SDK | Required | Display, selection, annotations, metadata helper, search verification | Source-integrated; complex PDF compatibility requires corpus/runtime testing. |
 | Vision | Apple SDK | Optional feature | Local OCR | Source-integrated; recognition quality and language behavior require real documents/devices. |
 | CoreText/CoreGraphics | Apple SDK | Required for fallback/OCR layers | Font analysis and vector PDF overlay generation | Testable with included corpus, but not all scripts/fonts/layouts are covered. |
-| ImageIO | Apple SDK | Optional image feature | Decode and normalize imported images | Source-integrated; full format compatibility depends on platform codecs. |
-| PDFium | `chromium/7811`, revision `9e5d491ff73630b6a423689698290650050e7b3f`; framework version `144.0.7811` | Required | Primary PDF editing and serialization | Checked-in hashes and generated license graph are recorded; independent reproducibility, vulnerabilities, final signing, and runtime behavior need separate verification. |
-| Local PDFium patches | `pdfium-clang-rt-pinned.patch`, `pdfium-form-xobject-cow.patch`, `pdfium-phase3-object-editing.patch`, `pdfium-page-content-preservation.patch` | Required by current bridge behavior | Pinned toolchain compatibility, nested Form isolation, object editing, non-pattern color conversion, Shading regeneration, and Pattern paint regeneration | Patch files, exact build inputs, rebuilt framework slices, and package regressions were verified on 2026-08-29. |
+| ImageIO | Apple SDK | Image import, export, and compression | Decode and normalize imported images, and encode JPEG compression candidates | Source-integrated; full format compatibility depends on platform codecs. |
+| PDFium | `chromium/8206`, revision `9469fd74d12d2ed03cbbf600962d95cb032bf7b9`; framework version `161.0.8206` | Required | Primary PDF editing and serialization | Checked-in hashes and generated license graph are recorded; independent reproducibility, vulnerabilities, final signing, and runtime behavior need separate verification. |
+| Local PDFium patches | `pdfium-clang-rt-pinned.patch`, `pdfium-form-xobject-cow.patch`, `pdfium-phase3-object-editing.patch`, `pdfium-page-content-preservation.patch` | Required by current bridge behavior | Pinned toolchain compatibility, nested Form isolation, object editing, non-pattern color conversion, Shading regeneration, and Pattern paint regeneration | The rebuilt slices and their binary metadata were checked. Package and app regressions require manual verification. |
 | Noto Sans CJK TC Regular | Bundled OTF; SIL OFL 1.1 | Required for Unicode fallback/OCR insertion | Embedded searchable Unicode text | Full OFL text is included in the app Acknowledgements resource; final Archive exposure remains release verification. |
-| Swift ASN.1 / Swift Certificates / Swift Crypto | 1.7.2 / 1.20.0 / 4.5.2, revisions in `Package.resolved` | Required by X509 signing support | ASN.1 and certificate parsing plus cryptographic support | Root notices and full license texts from each pinned checkout are included in the app Acknowledgements resource. |
+| Swift ASN.1 / Swift Certificates / Swift Crypto | 1.7.6 / 1.22.0 / 5.2.0, revisions in `Package.resolved` | Required by X509 signing support | ASN.1 and certificate parsing plus cryptographic support | The app Acknowledgements resource includes root notices and license texts for the pinned packages and Swift Crypto’s vendored BoringSSL. |
 
 PDFium is an official open-source PDF engine, but this repository uses a checked-in build with local patches rather than a remotely resolved official binary artifact. There are no unofficial web endpoints or third-party service APIs.
 
@@ -463,8 +475,8 @@ PDFium is an official open-source PDF engine, but this repository uses a checked
 - Project and scheme: `PDF Editor`.
 - Product type: application.
 - Debug and Release configurations.
-- App version: 1.1.2.
-- Build number: 20261005.
+- App version: 1.2.1.
+- Build number: 20261223.
 - Bundle identifier: `com.sunny.pdf-editor`.
 - Both platform plists set `ITSAppUsesNonExemptEncryption` to `false` after App
   Store Connect reported that no documentation is required for distribution
@@ -568,18 +580,29 @@ No first-party URLSession, WebView, authentication, account, analytics, telemetr
 
 ### Native dependency and distribution
 
-The four checked-in PDFium Mach-O hashes can be compared with `Packages/PDFiumBridge/Vendor/NOTICE.md`. On 2026-09-14 every slice's `CFBundleVersion` was normalized from four components to the distribution-compatible `144.0.7811`, its privacy manifest was added, the framework was ad-hoc signed again, and the post-signing binary hash was refreshed in that notice. Matching hashes prove consistency with that repository record only; they do not independently prove upstream provenance, reproducibility, vulnerability status, or that the final app embeds the intended signed slices.
+`Packages/PDFiumBridge/Vendor/NOTICE.md` records the SHA-256 hashes of the
+four signed PDFium framework binaries and their bundled symbols. Each slice
+uses the three-component `CFBundleVersion` `161.0.8206` and carries its own
+privacy manifest. App embedding and distribution signing still require
+Archive validation.
 
-On 2026-09-14 Chromium's pinned `tools/licenses/licenses.py` was run against
-the patched `//:pdfium` GN graph for all seven shipped architecture/platform
-configurations. All strict scans passed and produced an identical eight-entry
-set: PDFium, Abseil, fast_float, HarfBuzz, ICU, libjpeg-turbo, llvm-libc, and
-zlib. The full output was combined with the exact pinned Swift package notices
-and licenses plus the Noto OFL in `PDF Editor/THIRD_PARTY_NOTICES.txt`. The
-app's Tools/About section opens this resource in a selectable read-only view.
-`THIRD_PARTY_NOTICES.md` records the tool and input revisions, the two
-format-only metadata/heading adaptations, and deterministic hashes. Final
+Chromium's pinned license generator scanned the patched `//:pdfium` GN
+graph for all seven shipping architecture and platform configurations. All
+strict scans passed and produced the same 13 notice sections. The app
+combines this output with the pinned Swift package notices and licenses,
+the BoringSSL license, and the Noto OFL in
+`PDF Editor/THIRD_PARTY_NOTICES.txt`. The app's Tools/About section opens this
+resource in a selectable read-only view.
+
+`THIRD_PARTY_NOTICES.md` records the tool and input revisions, the
+heading adjustment, and the output hashes. Final
 Archive inclusion and runtime presentation remain manually unverified.
+
+The current XCFramework was rebuilt on 2026-12-14 with Xcode 27.2 (27B52)
+and the 27.2 SDKs for iOS device, iOS Simulator, Mac Catalyst, and macOS.
+The current binary hashes and bundled iOS-device and macOS dSYM hashes are
+recorded in the [PDFium provenance notes](Packages/PDFiumBridge/Vendor/NOTICE.md).
+The 2026-09-14 results below refer to the earlier build.
 
 On 2026-09-14 the iOS device PDFium slice was rebuilt from the same pinned,
 patched source with Xcode 26.6 (17F113), iOS SDK 26.5 (23F81a), and
@@ -885,6 +908,7 @@ The builds establish compilation and bundle construction for those destinations.
 - Other physical iPhone/iPad execution and file-provider behavior.
 - Signed macOS application behavior, sandbox enforcement, Hardened Runtime, entitlements, signing, notarization, and App Store behavior.
 - Broad manual UI workflows, AcroForm body-drag versus corner-resize interaction, accessibility text sizes, semantic Undo/Redo verification beyond the user-tested app-authored Textbox path, confirmation that other Undo/Redo operations have no visible blank frame or SwiftUI publish-during-update warning, save/close/reopen, real password-restricted permission combinations, and visual inspection of generated pages. A scoped macOS comment Apply workflow was manually exercised on 2026-08-25, and the Textbox Delete/Undo/Redo display path was manually exercised on 2026-09-01.
+- Compression preset selection, progress and cancellation, native copy export, and visual quality across representative PDFs on macOS and iOS/iPadOS.
 - Image-export options/progress/file-destination interaction, multi-file behavior with third-party file providers, and visual comparison of PNG/JPEG output against representative PDFs on macOS and iOS.
 - OCR quality on representative scanned documents and all languages/scripts.
 - Independent clean-environment PDFium reproducibility beyond the verified

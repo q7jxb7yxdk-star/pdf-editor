@@ -182,28 +182,32 @@ final class PDFEditorDocument: ReferenceFileDocument {
     }
 
     init(data: Data) throws {
-        guard let document = PDFAnnotationService.makePresentationDocument(data: data) else {
-            throw CocoaError(.fileReadCorruptFile)
-        }
-
-        sourceData = data
+        let opened = try Self.openDocument(data)
+        sourceData = opened.workingData
         persistedData = data
         authorizedPassword = nil
         presentationPassword = nil
-        pdfDocument = document
+        pdfDocument = opened.document
     }
 
-    required init(configuration: ReadConfiguration) throws {
-        guard let data = configuration.file.regularFileContents,
-              let document = PDFAnnotationService.makePresentationDocument(data: data) else {
+    required convenience init(configuration: ReadConfiguration) throws {
+        guard let data = configuration.file.regularFileContents else {
             throw CocoaError(.fileReadCorruptFile)
         }
+        try self.init(data: data)
+    }
 
-        sourceData = data
-        persistedData = data
-        authorizedPassword = nil
-        presentationPassword = nil
-        pdfDocument = document
+    private static func openDocument(_ data: Data) throws -> (document: PDFDocument, workingData: Data) {
+        guard let original = PDFAnnotationService.makePresentationDocument(data: data) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        if !original.isEncrypted,
+           let correctedData = PDFImportedFontRepair.correctedData(data),
+           let corrected = PDFAnnotationService.makePresentationDocument(data: correctedData),
+           corrected.pageCount == original.pageCount {
+            return (corrected, correctedData)
+        }
+        return (original, data)
     }
 
     func snapshot(contentType: UTType) throws -> Data {

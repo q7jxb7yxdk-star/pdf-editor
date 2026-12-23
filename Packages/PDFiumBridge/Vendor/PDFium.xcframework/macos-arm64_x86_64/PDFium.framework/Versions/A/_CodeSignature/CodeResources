@@ -6,7 +6,7 @@
 	<dict>
 		<key>Resources/Info.plist</key>
 		<data>
-		FGW1A2WEet+mNI23kSRmmYFHxGs=
+		wH3MA+/5wV+1fb5MM1KevSeu45Q=
 		</data>
 		<key>Resources/PrivacyInfo.xcprivacy</key>
 		<data>
@@ -19,28 +19,28 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			gCB4mGLoF3Xnd8O7bkTrQp6rpsv4kEvfLpFfpQ04xH0=
+			oTAP3P3klaTwzInQRU2i7Ut1KoXUtyoaL5/qtBU35vE=
 			</data>
 		</dict>
 		<key>Headers/cpp/fpdf_scopers.h</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			jSvS2pO9VWRmAmggPmZXbcgsI70XFXlpdYq3xRNVwFU=
+			Q9lPz+u/fyftuiMT3lE/BSoBGfwy7bNSRq9Da+Z2Exg=
 			</data>
 		</dict>
 		<key>Headers/fpdf_annot.h</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			FtLkNZrz5UVy53qAuq4DEr8MlmTawxPmp9Lwdp1E0ug=
+			QK3WGNpNCe4fjqosH/MB2rkOyDFdlK9nP+q9tnq/zjs=
 			</data>
 		</dict>
 		<key>Headers/fpdf_attachment.h</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			DUwyKPaeo65PTllGlXs1woFZqfU53hrMLsD7Xl4KEdk=
+			TwB+oFLq7RnJsciIymOiq96W8CUqyPN4BaGlDvO5omA=
 			</data>
 		</dict>
 		<key>Headers/fpdf_catalog.h</key>
@@ -61,14 +61,14 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			0Alig9ZdB3E3tt5wZRoZ2Iq/dCxO4RSbW8q7b9lKkC0=
+			+Ru6di8EsvzabBDGFOxBdC6dR/epgT9sOswqoPbhlbA=
 			</data>
 		</dict>
 		<key>Headers/fpdf_edit.h</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			FNswMv7shBKPHk+m2dkARN+Y2PPhv+oVPB4ghljGz+4=
+			QUeZVgwguFX0OS2ZVKQak7TX+2dagkMCnG0Non+geTk=
 			</data>
 		</dict>
 		<key>Headers/fpdf_ext.h</key>
@@ -89,7 +89,7 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			c0Dcvk8SdxrluxzDAJtG7hOcEy8RjQvNDLqQC3SqHkc=
+			h5LtU98/WFLxqLmNK24UCJirWViI34ovcLyMFl0YjBI=
 			</data>
 		</dict>
 		<key>Headers/fpdf_fwlevent.h</key>
@@ -110,7 +110,7 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			ZwbLq4rS54QRd8yiV3wrx4szA+0dvBfV1yR2bQaimyQ=
+			kxzM2mLXJSgLhgIMRmPfek8Wu2zE+sVfnbJsxlfnRVY=
 			</data>
 		</dict>
 		<key>Headers/fpdf_progressive.h</key>
@@ -145,7 +145,7 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			r4CLfKaHivwQunm7l0voT7c6lmVMa9XUlT0BdvGYy+g=
+			pPhSM3CwXvUZhY0O6ptHhrwI8+GjTNzZQfi2D41K4/Q=
 			</data>
 		</dict>
 		<key>Headers/fpdf_sysfontinfo.h</key>
@@ -180,14 +180,14 @@
 		<dict>
 			<key>hash2</key>
 			<data>
-			xj91NmJrI94fEQz9UM6ajxgB1qk3AzT+OgXgvybSHw0=
+			IfsRg0YHx0y8HjqawUqFpdupXXZp7IbCHAWkiQo4ZI0=
 			</data>
 		</dict>
 		<key>Resources/Info.plist</key>
 		<dict>
 			<key>hash2</key>
 			<data>
-			LbDu4Q1ZkAIjjcZJH6G+41wHZeH+BpsebkEex95ydH8=
+			e9UVIwZMAWhTFDd6U8Ewbou/We3DW0KcmsK9rgJd0H0=
 			</data>
 		</dict>
 		<key>Resources/PrivacyInfo.xcprivacy</key>

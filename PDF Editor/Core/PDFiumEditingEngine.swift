@@ -265,6 +265,39 @@ nonisolated final class PDFiumEditingSession: PDFEditingSession, PDFObjectEditin
         return PEPDFDocumentHasSignedSignature(handle)
     }
 
+    func visitImagePlacements(
+        pageCount: Int,
+        onPageCompleted: (Int) -> Void,
+        visitor: @escaping (Int, UnsafeRawBufferPointer, CGSize) -> Bool
+    ) throws {
+        let actualPageCount = PDFiumAccess.lock.withLock { Int(PEPDFDocumentPageCount(handle)) }
+        guard actualPageCount == pageCount else { throw PDFCompressionError.preparationFailed }
+        typealias Visitor = (UnsafeRawBufferPointer, CGSize) -> Bool
+        for index in 0..<actualPageCount {
+            try Task.checkCancellation()
+            let visitPageImage: Visitor = { bytes, size in visitor(index, bytes, size) }
+            let succeeded = PDFiumAccess.lock.withLock {
+                withUnsafePointer(to: visitPageImage) { callback in
+                    PEPDFPageVisitImagePlacements(
+                        handle, Int32(index),
+                        { context, bytes, length, width, height in
+                            guard let context, let bytes else { return false }
+                            let visit = context.assumingMemoryBound(to: Visitor.self).pointee
+                            return visit(
+                                UnsafeRawBufferPointer(start: bytes, count: length),
+                                CGSize(width: width, height: height)
+                            )
+                        },
+                        UnsafeMutableRawPointer(mutating: callback)
+                    )
+                }
+            }
+            try Task.checkCancellation()
+            guard succeeded else { throw PDFCompressionError.preparationFailed }
+            onPageCompleted(index + 1)
+        }
+    }
+
     func unlock(withPassword password: String) throws {
         PDFiumAccess.lock.lock()
         defer { PDFiumAccess.lock.unlock() }
